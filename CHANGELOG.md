@@ -7,6 +7,13 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The version is written in `TSMoveables/version.hpp`, `CMakeLists.txt` and the
 git tag, and `make check-version` fails if those three ever disagree.
 
+## [1.12.2] — 2026-12-01
+
+### Changed
+
+- `third_party/core` is pinned at snicholls-core **`v0.29.2`**, the family's one version. `third_party/tooling`
+  stays at `v0.3.2`. No API change here, and no source change was needed.
+
 ## [1.12.1] — 2026-11-27
 
 ### Changed
