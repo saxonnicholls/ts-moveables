@@ -9,6 +9,8 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.14.0] — 2026-12-09
+
 ### Added
 
 - **`harris_michael_list<T, Compare>`** (`concurrent/harris_michael_list.hpp`) and
