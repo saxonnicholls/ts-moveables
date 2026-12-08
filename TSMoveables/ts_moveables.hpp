@@ -26,6 +26,11 @@
 #include "concurrent/mpmc_queue.hpp"                   // IWYU pragma: export
 #include "concurrent/disruptor.hpp"                    // IWYU pragma: export
 #include "concurrent/seqlock.hpp"                      // IWYU pragma: export
+#include "concurrent/hazard_pointer.hpp"               // IWYU pragma: export
+#include "interfaces/hazard_reclamation.hpp"           // IWYU pragma: export
+#include "interfaces/hazard_reclamation_conformance.hpp" // IWYU pragma: export
+#include "concurrent/treiber_stack.hpp"                // IWYU pragma: export
+#include "concurrent/michael_scott_queue.hpp"          // IWYU pragma: export
 #include "moveable/signal.hpp"              // IWYU pragma: export
 #include "logging/logger.hpp"                      // IWYU pragma: export
 #include "concurrent/thread_pool.hpp"                  // IWYU pragma: export

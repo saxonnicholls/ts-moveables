@@ -22,6 +22,40 @@ git tag, and `make check-version` fails if those three ever disagree.
   - `make demo-random` draws a key and core's UUID v4s from it. `make bench-random` compares it with OpenSSL's
     `RAND_bytes` and `arc4random_buf`.
 
+- **Hazard pointers** (`TSMoveables/concurrent/hazard_pointer.hpp`, C++17, in the single header): safe memory
+  reclamation for lock-free structures.
+  - **The C++26 interface, member for member:** `hazard_pointer_obj_base<T, D>`, `hazard_pointer`,
+    `make_hazard_pointer`, in namespace `snicholls`. One test body is written to the standard alone and runs against
+    this and, where the standard library has `<hazard_pointer>`, against that.
+  - **More than the standard:** typed domains that are values. `hazard_domain<T, Slots, Reclaim, Reclamation>` is
+    moveable (a class that holds one keeps the rule of zero); `static_hazard_domain` is one per node type for the
+    life of the process. A handle (`basic_hazard_pointer<Domain>`, or the immovable `hazard_guard`) owns its slot
+    outright, so it can be made on one thread and moved to, used on and destroyed on another.
+  - **The reader's barrier:** a plain store where the operating system can impose the barrier from outside
+    (`membarrier` on Linux, `FlushProcessWriteBuffers` on Windows), a seq_cst store elsewhere (macOS, the BSDs, a
+    kernel that refuses). `hazard_asymmetric()` says which (`concurrent/hazard_barrier.hpp`). On Linux the plain
+    store makes a protected read about three times faster (340 to 440 million a second per thread, against 127 to
+    133 million with the seq_cst store).
+  - **When and where reclamation runs is a contract** in both forms, with adapters both ways and a conformance kit:
+    `concepts/hazard_reclamation.hpp`, `interfaces/hazard_reclamation.hpp`,
+    `interfaces/hazard_reclamation_conformance.hpp`. Implementations: `scan_on_retire` (the default; it scans sixteen
+    times less often where a scan makes the process-wide barrier call), `scan_every<N>`, and `hand_over_batches<N>` with `hazard_reclaimer`, a dedicated thread, so workers never scan.
+    `any_hazard_reclamation` chooses at run time.
+  - Handles: a hazard pointer destroyed late in its thread's exit still returns its slot; a `Reclaim` may itself
+    retire to its own domain.
+  - `node_cache<T>` and `hazard_recycle`: nodes are reused through a per-thread free list with a shared depot
+    behind it, so a producer and a consumer on different threads trade batches of 128, not single allocations.
+- **`treiber_stack<T>`** (`concurrent/treiber_stack.hpp`) and **`michael_scott_queue<T>`**
+  (`concurrent/michael_scott_queue.hpp`): unbounded lock-free MPMC LIFO and FIFO on hazard pointers. Both are
+  moveable with no special members of their own, and take the domain (`hazard_owned<>`, `hazard_static<>`) and its
+  reclamation as a template argument.
+  - Tests (35, in the main suite): every node accounted for across scans, thread exit, domain destruction and
+    moves; handles across threads; each element exactly once under contention; and 400 recorded histories per
+    structure checked for linearizability. Clean under ThreadSanitizer and ASan on Linux, GCC and Clang.
+  - `make demo-hazard` replaces a routing table under its readers, runs a pipeline of two queues and a buffer pool,
+    and compares where reclamation runs. `make bench-hazard` measures throughput against Boost.Lockfree,
+    moodycamel, Folly, `shared_ptr` and mutexes.
+
 ## [1.12.2] — 2026-12-01
 
 ### Changed

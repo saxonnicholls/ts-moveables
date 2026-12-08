@@ -1,0 +1,372 @@
+//
+//  hazard_pointer_demo.cpp
+//  TSMoveables
+//
+//  Copyright 2010-2026 Saxon Herschel Nicholls
+//
+//  Thread Safe Moveables - hazard pointers at work, four ways, each with its throughput:
+//
+//    1. A routing table that is replaced while it is being read (the C++26 interface: hazard_pointer_obj_base,
+//       make_hazard_pointer). Readers never block and never see a table that has been freed.
+//    2. A pipeline: producers, a michael_scott_queue of jobs, workers, a queue of results, and a treiber_stack as
+//       the pool the job buffers come from and go back to. The pipeline is a plain struct with no special
+//       members, built in one place and moved to where it runs.
+//    3. Where reclamation runs: the same queue workload with each thread scanning for itself (scan_on_retire) and
+//       with a dedicated reclaimer thread (hand_over_batches), with the worst single pop each way.
+//    4. A hazard pointer made on one thread and handed to another, still protecting what it protected.
+//
+//  Prints what it does, and exits non-zero if a reader sees a broken table, a job is lost or repeated, a checksum
+//  is wrong, or anything retired is not reclaimed.
+//
+//      make demo-hazard
+//
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "concurrent/hazard_pointer.hpp"
+#include "concurrent/michael_scott_queue.hpp"
+#include "concurrent/treiber_stack.hpp"
+
+using namespace snicholls;
+using clock_type = std::chrono::steady_clock;
+
+namespace {
+
+double seconds_since(clock_type::time_point t0)
+{
+    return std::chrono::duration<double>(clock_type::now() - t0).count();
+}
+
+int failures = 0;
+void expect(bool ok, const char* what)
+{
+    if (!ok) {
+        std::printf("FAIL: %s\n", what);
+        ++failures;
+    }
+}
+
+// ---- 1. a routing table replaced under its readers ------------------------------------------------------------
+
+std::atomic<int> tables_alive{0};
+
+struct routing_table : hazard_pointer_obj_base<routing_table> {
+    std::uint64_t version = 0;
+    std::uint32_t next_hop[64];
+    std::uint64_t checksum = 0;                 // of the hops: a table half-written or freed does not add up
+
+    explicit routing_table(std::uint64_t v) : version(v)
+    {
+        for (std::uint32_t i = 0; i < 64; ++i) {
+            next_hop[i] = std::uint32_t(v * 2654435761u + i);
+            checksum += next_hop[i];
+        }
+        ++tables_alive;
+    }
+    ~routing_table()
+    {
+        checksum = 0xdead;
+        --tables_alive;
+    }
+    bool intact() const noexcept
+    {
+        std::uint64_t sum = 0;
+        for (std::uint32_t hop : next_hop)
+            sum += hop;
+        return sum == checksum;
+    }
+};
+
+void hot_table()
+{
+    constexpr int readers = 4;
+    constexpr std::uint64_t versions = 5000;
+    std::atomic<routing_table*> current{new routing_table(0)};
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> lookups{0};
+    std::atomic<int> broken{0}, went_back{0};
+
+    std::vector<std::thread> threads;
+    const auto t0 = clock_type::now();
+    for (int r = 0; r < readers; ++r)
+        threads.emplace_back([&] {
+            hazard_pointer h = make_hazard_pointer();
+            std::uint64_t mine = 0, last_version = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                const routing_table* t = h.protect(current);
+                if (!t->intact())
+                    ++broken;
+                if (t->version < last_version)
+                    ++went_back;
+                last_version = t->version;
+                h.reset_protection();
+                ++mine;
+            }
+            lookups += mine;
+        });
+    for (std::uint64_t v = 1; v <= versions; ++v) {
+        routing_table* old = current.exchange(new routing_table(v));
+        old->retire();                          // deleted once no reader holds it
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    stop.store(true);
+    for (auto& t : threads)
+        t.join();
+    const double took = seconds_since(t0);
+
+    current.exchange(nullptr)->retire();
+    default_hazard_domain::collect();
+    std::printf("1. routing table: %d readers made %.1f million full-table lookups a second while it was replaced "
+                "%llu times;\n   no reader saw a broken table, and %d tables remain\n",
+                readers, double(lookups.load()) / took / 1e6, (unsigned long long)versions, tables_alive.load());
+    expect(broken.load() == 0, "a reader saw a table that did not add up");
+    expect(went_back.load() == 0, "a reader saw an older table after a newer one");
+    expect(tables_alive.load() == 0, "a retired table was not reclaimed");
+}
+
+// ---- 2. a pipeline that is a plain, moveable struct -------------------------------------------------------------
+
+struct buffer {
+    std::vector<std::uint32_t> words;
+};
+struct job {
+    std::uint64_t id = 0;
+    std::unique_ptr<buffer> data;
+};
+struct result {
+    std::uint64_t id = 0;
+    std::uint64_t sum = 0;
+};
+
+// No special members: the queues and the stack move, so the pipeline does
+struct pipeline {
+    michael_scott_queue<job> jobs;
+    michael_scott_queue<result> results;
+    treiber_stack<std::unique_ptr<buffer>> pool;
+    std::size_t words_per_job = 0;
+};
+
+pipeline build_pipeline(std::size_t buffers, std::size_t words)
+{
+    pipeline p;
+    p.words_per_job = words;
+    for (std::size_t i = 0; i < buffers; ++i) {
+        auto b = std::make_unique<buffer>();
+        b->words.resize(words);
+        p.pool.push(std::move(b));
+    }
+    return p;
+}
+
+void run_pipeline()
+{
+    constexpr int producers = 2, workers = 4;
+    constexpr std::uint64_t jobs_each = 100000;
+    std::vector<pipeline> built;
+    built.push_back(build_pipeline(256, 16));           // built here, moved into the vector, and run from there
+    pipeline& p = built.front();
+
+    std::atomic<int> producing{producers};
+    std::atomic<std::uint64_t> buffers_made{0};
+    std::vector<std::thread> threads;
+    const auto t0 = clock_type::now();
+    for (int w = 0; w < producers; ++w)
+        threads.emplace_back([&, w] {
+            for (std::uint64_t i = 0; i < jobs_each; ++i) {
+                auto pooled = p.pool.try_pop();
+                std::unique_ptr<buffer> b;
+                if (pooled) {
+                    b = std::move(*pooled);
+                } else {                                // the pool ran dry: make one, it joins the pool later
+                    b = std::make_unique<buffer>();
+                    b->words.resize(p.words_per_job);
+                    ++buffers_made;
+                }
+                const std::uint64_t id = std::uint64_t(w) * jobs_each + i;
+                for (std::size_t k = 0; k < b->words.size(); ++k)
+                    b->words[k] = std::uint32_t(id + k);
+                p.jobs.push(job{id, std::move(b)});
+            }
+            --producing;
+        });
+    for (int w = 0; w < workers; ++w)
+        threads.emplace_back([&] {
+            for (;;) {
+                const bool finished = producing.load() == 0;
+                auto j = p.jobs.try_pop();
+                if (!j) {
+                    if (finished)
+                        break;
+                    continue;
+                }
+                std::uint64_t sum = 0;
+                for (std::uint32_t word : j->data->words)
+                    sum += word;
+                p.results.push(result{j->id, sum});
+                p.pool.push(std::move(j->data));        // the buffer goes back for the next job
+            }
+        });
+    for (auto& t : threads)
+        t.join();
+    const double took = seconds_since(t0);
+
+    const std::uint64_t total = std::uint64_t(producers) * jobs_each;
+    std::vector<bool> seen(total, false);
+    std::uint64_t count = 0, wrong = 0, repeated = 0;
+    while (auto r = p.results.try_pop()) {
+        ++count;
+        if (seen[r->id])
+            ++repeated;
+        seen[r->id] = true;
+        std::uint64_t want = 0;
+        for (std::size_t k = 0; k < p.words_per_job; ++k)
+            want += std::uint32_t(r->id + k);
+        if (r->sum != want)
+            ++wrong;
+    }
+    std::printf("2. pipeline: %llu jobs through two queues and a buffer pool at %.2f million jobs a second "
+                "(%d producers, %d workers);\n   every job once, every checksum right, %llu buffers made beyond "
+                "the 256 pooled\n",
+                (unsigned long long)count, double(total) / took / 1e6, producers, workers,
+                (unsigned long long)buffers_made.load());
+    expect(count == total && repeated == 0, "a job was lost or done twice");
+    expect(wrong == 0, "a checksum was wrong: a buffer was shared or reused too early");
+}
+
+// ---- 3. where reclamation runs -------------------------------------------------------------------------------
+
+struct outcome {
+    double millions_per_second = 0;
+    double worst_pop_microseconds = 0;
+    bool correct = false;
+};
+
+template <typename Queue, typename Attach>
+outcome reclaim_run(Attach&& attach)
+{
+    constexpr int pairs = 2;
+    constexpr int each = 400000;
+    Queue q;
+    auto attached = attach(q);                          // a reclaimer thread, or nothing
+    (void)attached;
+    std::atomic<int> producing{pairs};
+    std::atomic<long long> sum{0};
+    std::atomic<std::int64_t> worst_ns{0};
+    std::vector<std::thread> threads;
+    const auto t0 = clock_type::now();
+    for (int p = 0; p < pairs; ++p)
+        threads.emplace_back([&] {
+            for (int i = 1; i <= each; ++i)
+                q.push(i);
+            --producing;
+        });
+    for (int c = 0; c < pairs; ++c)
+        threads.emplace_back([&] {
+            long long mine = 0;
+            std::int64_t worst = 0;
+            int out = 0;
+            for (;;) {
+                const bool finished = producing.load(std::memory_order_relaxed) == 0;
+                const auto a = clock_type::now();
+                const bool got = q.try_pop(out);
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(clock_type::now() - a).count();
+                if (ns > worst)
+                    worst = ns;
+                if (got)
+                    mine += out;
+                else if (finished)
+                    break;
+            }
+            sum += mine;
+            std::int64_t seen = worst_ns.load();
+            while (worst > seen && !worst_ns.compare_exchange_weak(seen, worst)) {
+            }
+        });
+    for (auto& t : threads)
+        t.join();
+    outcome o;
+    o.millions_per_second = double(pairs) * each / seconds_since(t0) / 1e6;
+    o.worst_pop_microseconds = double(worst_ns.load()) / 1e3;
+    o.correct = sum.load() == (long long)pairs * ((long long)each * (each + 1) / 2);
+    return o;
+}
+
+void where_reclamation_runs()
+{
+    using scanning = michael_scott_queue<int>;
+    using handing_over = michael_scott_queue<int, hazard_owned<hand_over_batches<>>>;
+
+    const outcome inline_scan = reclaim_run<scanning>([](scanning&) { return 0; });
+    const outcome dedicated = reclaim_run<handing_over>(
+        [](handing_over& q) { return hazard_reclaimer<handing_over::domain_type>(q.domain()); });
+
+    std::printf("3. where reclamation runs, the same 800,000 elements through one queue (2 producers, 2 consumers):\n"
+                "   each thread scans for itself   %.2f million a second, worst pop %.0f microseconds\n"
+                "   a dedicated reclaimer thread   %.2f million a second, worst pop %.0f microseconds\n"
+                "   (the worst pop on a shared machine is mostly the scheduler; the choice is a template argument,\n"
+                "   or any_hazard_reclamation at run time)\n",
+                inline_scan.millions_per_second, inline_scan.worst_pop_microseconds, dedicated.millions_per_second,
+                dedicated.worst_pop_microseconds);
+    expect(inline_scan.correct && dedicated.correct, "elements were lost or repeated");
+}
+
+// ---- 4. a hazard pointer that changes threads ------------------------------------------------------------------
+
+void handle_changes_threads()
+{
+    std::atomic<routing_table*> current{new routing_table(7)};
+
+    hazard_pointer h = make_hazard_pointer();
+    const routing_table* snapshot = h.protect(current);
+
+    // The table is replaced and retired; the snapshot is still held by h
+    current.exchange(new routing_table(8))->retire();
+    default_hazard_domain::collect();
+    const int while_held = tables_alive.load();
+
+    bool intact_elsewhere = false;
+    std::thread other([&intact_elsewhere, snapshot, held = std::move(h)]() mutable {
+        intact_elsewhere = snapshot->intact() && snapshot->version == 7;   // read on a thread that never protected it
+        held.reset_protection();                                            // and let go of here
+    });
+    other.join();
+    default_hazard_domain::collect();
+    const int after = tables_alive.load();
+
+    current.exchange(nullptr)->retire();
+    default_hazard_domain::collect();
+    std::printf("4. a hazard pointer made on one thread and moved to another kept version 7 readable there "
+                "(%d tables alive\n   while held, %d once released)\n",
+                while_held, after);
+    expect(h.empty(), "the moved-from hazard pointer is not empty");
+    expect(intact_elsewhere, "the snapshot was not intact on the other thread");
+    expect(while_held == 2 && after == 1, "the protected table was reclaimed early, or never");
+    expect(tables_alive.load() == 0, "a table was left behind");
+}
+
+} // namespace
+
+int main()
+{
+    std::printf("hazard pointers: readers publish with %s\n\n",
+                hazard_asymmetric() ? "a plain store (the operating system imposes the barrier at each scan)"
+                                    : "a seq_cst store (this system has no process-wide barrier to ask for)");
+    hot_table();
+    run_pipeline();
+    where_reclamation_runs();
+    handle_changes_threads();
+    if (failures != 0) {
+        std::printf("\n%d check(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("\nok: nothing read after it was freed, nothing lost, nothing left behind\n");
+    return 0;
+}

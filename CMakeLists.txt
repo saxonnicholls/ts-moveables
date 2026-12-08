@@ -88,8 +88,11 @@ if(TS_MOVEABLES_BUILD_TESTS)
         tests/tests_http2.cpp
         tests/tests_global.cpp
         tests/tests_random.cpp
+        tests/tests_hazard_pointer.cpp
         tests/concepts/transport_delegate_test.cpp
-        tests/interfaces/transport_delegate_test.cpp)
+        tests/concepts/hazard_reclamation_test.cpp
+        tests/interfaces/transport_delegate_test.cpp
+        tests/interfaces/hazard_reclamation_test.cpp)
     target_link_libraries(ts_moveables_tests PRIVATE snicholls::ts_moveables)
     add_test(NAME unit_tests COMMAND ts_moveables_tests)
 

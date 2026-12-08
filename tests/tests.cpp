@@ -45,6 +45,9 @@ void run_global_tests();
 void run_transport_concept_tests();
 void run_transport_interface_tests();
 void run_random_tests();
+void run_hazard_pointer_tests();
+void run_hazard_reclamation_concept_tests();
+void run_hazard_reclamation_interface_tests();
 
 using namespace snicholls;
 using namespace std::chrono_literals;
@@ -878,6 +881,9 @@ int main(int argc, char** argv)
         run_thread_pool_tests();
         run_parallel_for_tests();
         run_global_tests();
+        run_hazard_reclamation_concept_tests();
+        run_hazard_reclamation_interface_tests();
+        run_hazard_pointer_tests();
         test_once_flag();
         test_semaphore();
         test_latch();
@@ -929,6 +935,9 @@ int main(int argc, char** argv)
     run_transport_concept_tests();
     run_transport_interface_tests();
     run_random_tests();
+    run_hazard_reclamation_concept_tests();
+    run_hazard_reclamation_interface_tests();
+    run_hazard_pointer_tests();
 
     test_once_flag();
 

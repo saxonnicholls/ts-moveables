@@ -144,6 +144,12 @@ jobs:
       - name: OS random source demo
         run: make demo-random CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
+      # Hazard pointers, the Treiber stack and the Michael-Scott queue (their tests run in the main suite, under
+      # TSan and ASan where the job has them, and MSVC's): the demo replaces a table under readers, runs a
+      # pipeline and checks nothing was lost, repeated or left unreclaimed
+      - name: Hazard pointer demo
+        run: make demo-hazard CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
+
       - name: Process lifecycle - signals, config, environment, health, boot gate (tests, ASan)
         run: make test-process asan-process CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 

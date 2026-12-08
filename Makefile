@@ -7,6 +7,7 @@
 #   make tsan    build and run the unit tests under ThreadSanitizer
 #   make asan    build and run the unit tests under Address+UB Sanitizers
 #   make demo    build and run the demo (same code as the Xcode target)
+#   make demo-hazard  hazard pointers: a table replaced under readers, a pipeline, where reclamation runs
 #   make demo-remote  remote execution: client and workers over loopback (C++20, POSIX)
 #   make test-collective  allreduce, broadcast, barrier and all-to-all over TCP (C++20, POSIX)
 #   make single-include  write single_include/ts_moveables.hpp and ts_http_server.hpp (git-ignored)
@@ -472,6 +473,28 @@ build/random_bench: benchmarks/random_bench.cpp TSMoveables/random/os_random_sou
 bench-random: build/random_bench
 	./build/random_bench
 
+# Hazard pointers (concurrent/hazard_pointer.hpp) and the structures built on them. Their tests are in the main
+# suite (and so under `make tsan` and `make asan`). The demo is C++17 and verifies itself. The benchmark compares
+# with Boost.Lockfree when its headers are found (BOOST_INC to say where), moodycamel (benchmarks/third_party), and
+# Folly with HAZARD_FOLLY=1 (FOLLY_LIBS to say what to link).
+build/hazard_pointer_demo: demos/hazard_pointer_demo.cpp $(HEADERS) | build
+	$(CXX) $(CORE_INC) -ITSMoveables -std=c++17 -Wall -Wextra -pedantic -O2 $(EXTRA_FLAGS) -pthread \
+	    demos/hazard_pointer_demo.cpp -o $@ $(LDLIBS)
+
+demo-hazard: build/hazard_pointer_demo
+	./build/hazard_pointer_demo
+
+BOOST_INC   ?= $(shell brew --prefix boost 2>/dev/null || echo /usr)/include
+FOLLY_LIBS  ?= -lfolly -lglog -lgflags -lfmt -ldouble-conversion
+HAZARD_FOLLY ?=
+build/hazard_bench: benchmarks/hazard_bench.cpp $(HEADERS) benchmarks/third_party/concurrentqueue.h | build
+	$(CXX) $(CORE_INC) -ITSMoveables -Ibenchmarks/third_party -isystem $(BOOST_INC) -std=c++17 -O3 -DNDEBUG \
+	    $(if $(HAZARD_FOLLY),-DTS_BENCH_FOLLY) -pthread benchmarks/hazard_bench.cpp -o $@ \
+	    $(if $(HAZARD_FOLLY),$(FOLLY_LIBS)) $(LDLIBS)
+
+bench-hazard: build/hazard_bench
+	./build/hazard_bench
+
 # Byte-level BPE (demos/tokenizer): C++20, like the remote demo. Needs a data
 # directory from scripts/tokenizer/prepare.py (Python, with tiktoken and
 # rustbpe), so it is not in the self-verifying set CI runs:
@@ -604,4 +627,4 @@ check: check-msvc check-tests check-version
 clean:
 	rm -rf build
 
-.PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean
+.PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean

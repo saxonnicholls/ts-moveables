@@ -9,6 +9,7 @@ We often need to move, so called "immovable" objects in C++ such as atomics, mut
 - **[`synchronized<T>`](#synchronizedt)** — a value bonded to its mutex, reachable only under the lock, plus ready-made thread-safe heterogeneous containers (variant / tuple / any / type map / bag)
 - **[`circular_buffer`](#circular_buffer)** — a wait-free SPSC ring with two honest cache-line-separated atomics; ~2 ns/op batched
 - **[`disruptor`](#disruptor)** — the LMAX pattern: pre-allocated events, consumer dependency graphs, batch consumption, single **and** multi-producer; ~1 ns/event batched
+- **[hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp)** — safe memory reclamation for lock-free structures: the C++26 `<hazard_pointer>` interface member for member, plus domains that are moveable values, handles that cross threads, a reader path that is a plain store where the operating system allows it, and a choice of where reclamation runs. On them, an unbounded lock-free stack and queue
 - **[`intern_pool`](#intern_pool)** — content-addressed interning: identical values collapse to one shared, immutable instance (equal data ⇒ one pointer), self-cleaning via weak references, collision-safe by exact compare
 - **[`moveable_signal`](#moveable_signal)** — thread-safe signal/slot whose connections survive moves, with no lock held while slots run
 - **[`event_loop`](#event_loop)** — a clean, typed POSIX reactor (epoll / kqueue) whose dispatch is signals: handler lifetimes safe by construction, moveable watches and timers, replayable by design
@@ -145,6 +146,9 @@ Moved-from objects are always left valid and usable.
 | `concurrent/circular_buffer.hpp` | `circular_buffer<T>` / `circular_buffer<T, N>` | `boost::lockfree::spsc_queue` (immovable) | checked | checked, contents transfer |
 | `concurrent/intern_pool.hpp` | `intern_pool<T, Hash, Eq>` — content-addressed interning (hash-consing) | `boost::flyweight` | — (would fork identity) | quiescent; canonical pointers survive |
 | `concurrent/mpmc_queue.hpp` | `mpmc_queue<T>` (bounded, lock-free) | Vyukov bounded MPMC / moodycamel | — | quiescent, contents transfer |
+| `concurrent/hazard_pointer.hpp` | `hazard_pointer`, `hazard_pointer_obj_base`, `make_hazard_pointer` (the C++26 interface) + `hazard_domain`, `static_hazard_domain`, `basic_hazard_pointer`, `hazard_guard`, `hazard_reclaimer` | C++26 `<hazard_pointer>` / `folly::hazptr` | — | the domain takes its engine with it; a handle transfers its slot |
+| `concurrent/treiber_stack.hpp` | `treiber_stack<T>` (unbounded, lock-free LIFO) | `boost::lockfree::stack` | — | quiescent, contents transfer |
+| `concurrent/michael_scott_queue.hpp` | `michael_scott_queue<T>` (unbounded, lock-free FIFO) | `boost::lockfree::queue` / `folly::UMPMCQueue` | — | quiescent, contents transfer |
 | `concurrent/work_stealing_deque.hpp` | `work_stealing_deque<T>` (bounded Chase-Lev) | Chase-Lev / Taskflow internals | — | — (internal, stable) |
 | `concurrent/disruptor.hpp` | `disruptor<T, WaitStrategy>` + `multi_producer_disruptor<T>` | the LMAX Disruptor pattern | — | handle transfer, always safe |
 | `concurrent/thread_pool.hpp` | `task_pool` interface + `mutex_` / `sharded_` / `dispatch_` / `mpmc_` / `work_stealing_task_pool` | Taskflow / TBB / `std::async` | — | moveable handle (heap core) |
@@ -348,6 +352,147 @@ deliberately *not* wired into the hub's publish hot path: hashing a full frame o
 every publish costs more than the allocation a hit would save, so the win there is
 the shared-frame fan-out (see [`ws_broadcast_hub`](#ws_broadcast_hub)), not
 interning. Right tool, placed where it pays.
+
+## Hazard pointers (`concurrent/hazard_pointer.hpp`)
+
+A lock-free structure can unlink a node while another thread is still reading it. Hazard pointers are how the reader says so: it publishes the node's address in a *hazard slot* before using it, and a node that has been unlinked is *retired*, to be reclaimed only once no slot holds it. Readers never block and never wait; memory waiting to be reclaimed is bounded.
+
+**The C++26 interface, member for member.** Code written to `<hazard_pointer>` works by changing the namespace:
+
+```cpp
+struct config : snicholls::hazard_pointer_obj_base<config> { /* ... */ };
+std::atomic<config*> current;
+
+// a reader, on any thread
+snicholls::hazard_pointer h = snicholls::make_hazard_pointer();
+const config* c = h.protect(current);        // safe to read until h is reset or destroyed
+use(*c);
+
+// the writer
+config* old = current.exchange(next);
+old->retire();                               // deleted when no hazard pointer holds it
+```
+
+One test body is written to the standard alone; it runs against this library everywhere and against the standard library's own `<hazard_pointer>` wherever one exists.
+
+**More than the standard has.** The standard gives one process-wide, type-erased domain. Here a domain is also a typed value you can own:
+
+```cpp
+struct node : snicholls::hazard_link<node> { std::atomic<node*> next; int value; };
+
+struct my_structure {                        // no special members: it moves, and so does its domain
+    std::atomic<node*> head{nullptr};
+    snicholls::hazard_domain<node> domain;
+};
+
+auto& me = s.domain.local();                 // this thread's slots, by index: no acquisition at all
+node* n = me.protect(0, s.head);
+// ...
+me.clear(0);
+me.retire(unlinked);
+```
+
+| | What it is | Use it when |
+|---|---|---|
+| `hazard_domain<T, Slots, Reclaim, Reclamation>` | a **moveable value** that owns its engine. A move takes the engine with it (retired nodes, and handles made from it, stay valid) and leaves the source a fresh, working domain. Destroying it reclaims everything retired to it | the structure should own its reclamation: a member, the rule of zero, nothing outliving the object |
+| `static_hazard_domain<T, Slots, Reclaim, Reclamation>` | the pinned form: one per node type for the life of the process. The standard's domain is one of these | there is nothing to hold or move, and nodes may outlive the structure they came from |
+| `domain.local().protect(i, src)` | the calling thread's own block of `Slots` slots, by index | inside a structure that knows it needs slot 0 and slot 1 |
+| `basic_hazard_pointer<Domain>` (`hazard_pointer` is this on the standard's domain) | a **moveable handle** that owns one slot outright. It can be made on one thread and moved to, used on and destroyed on another, and `protect` is the same single store wherever it runs. It is a `unique_ptr` inside, so a class holding one keeps the rule of zero | the protection must travel: across a scope, into a task, to another thread |
+| `hazard_guard<Domain>` | the same, immovable | a scope |
+
+**What a reader pays.** Publishing a slot has to be ordered before re-reading the source, which is a store-load barrier on every `protect`. Where the operating system can impose that barrier on every thread from outside (`membarrier` on Linux 4.14+, `FlushProcessWriteBuffers` on Windows), the reader does a plain store and the reclaimer pays instead, once per scan. macOS and the BSDs have no such call, and a Linux kernel or sandbox may refuse it; there the reader's store is `seq_cst`. The choice is made once per process and `hazard_asymmetric()` reports it. Each thread's slots sit on their own cache lines and are found through `thread_local` storage, with a four-way cache so a thread working on several domains at once finds each without a search.
+
+**Where reclamation runs is a choice,** and a contract in both of the library's forms: a concept (`concepts/hazard_reclamation.hpp`, a template argument, no virtual call) and a pure virtual interface (`interfaces/hazard_reclamation.hpp`, chosen at run time), with adapters both ways and one conformance kit (`check_hazard_reclamation`) for any implementation of either.
+
+| Reclamation | What happens on retire | Use it when |
+|---|---|---|
+| `scan_on_retire` (default) | the retiring thread scans once `max(floor, 2 x slots)` of its nodes wait. The floor is 64, or 1,024 where each scan makes the process-wide barrier call, which interrupts every core | every thread can afford an occasional scan: the usual case |
+| `scan_every<N>` | the retiring thread scans every `N` retires | few threads and large nodes: a tighter bound on memory |
+| `hand_over_batches<N>` + `hazard_reclaimer` | the retiring thread hands over `N` nodes with one compare-and-swap; a dedicated thread scans | a worker's latency matters more than how soon memory returns |
+| `any_hazard_reclamation` | whichever of the above it was given at run time, through one virtual call per retire | the choice comes from configuration |
+
+A node's memory is reused, not returned to the allocator: `hazard_recycle` reclaims into a per-thread free list with a shared depot behind it (`node_cache`), so a producer and a consumer on different threads trade batches of 128 nodes under one lock acquisition, not single allocations. That alone doubled the queue's throughput and tripled the stack's.
+
+### `treiber_stack` and `michael_scott_queue`
+
+Two unbounded lock-free structures built on the above, and the model for writing your own:
+
+```cpp
+snicholls::michael_scott_queue<job> jobs;           // unbounded MPMC FIFO
+snicholls::treiber_stack<std::unique_ptr<buffer>> pool;   // unbounded MPMC LIFO: a free list
+
+jobs.push(std::move(j));
+if (auto next = jobs.try_pop()) run(*next);
+
+// the domain and its reclamation are a template argument
+snicholls::michael_scott_queue<job, snicholls::hazard_static<>> shared_domain;
+snicholls::michael_scott_queue<job, snicholls::hazard_owned<snicholls::hand_over_batches<>>> quiet;
+snicholls::hazard_reclaimer reclaimer(quiet.domain());    // its nodes are reclaimed on this thread
+```
+
+Both are moveable and declare no special members of their own; a move transfers the contents and leaves the source empty and usable. A popped element is destroyed by the pop itself; only its node waits for reclamation.
+
+**Which queue?** [`mpmc_queue`](#throughput) (bounded, a ring, no allocation) is faster and is the right default. `michael_scott_queue` is for when no bound can be chosen, or when "full" must not be a state the producer has to handle.
+
+### Hazard pointer throughput
+
+`make bench-hazard`, on the 16-core Intel Xeon W this library is developed on, macOS, Apple Clang `-O3`, while the machine was busy with other work. Treat the numbers as relative and rerun on your own hardware.
+
+Protected reads of one shared object while a writer replaces it 10,000 times a second, in millions of reads per second:
+
+| readers | 1 | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| hazard slot by index (`local().protect`) | 127 | 243 | 482 | 899 |
+| `hazard_pointer` handle (the C++26 interface) | 134 | 251 | 478 | 908 |
+| `std::atomic_load` of a `shared_ptr` | 25 | 12 | 11 | 11 |
+| `std::shared_mutex`, shared lock | 18 | 9 | 8 | 7 |
+
+A protected read costs about 8 ns and scales linearly, because readers write only their own cache line. `shared_ptr` and `shared_mutex` get slower as readers are added, because every reader writes the same one. At eight readers that is a factor of 80 and more.
+
+The same benchmark on Linux (Ubuntu 24.04 in Docker on the same machine, GCC 13 `-O3`), where readers get the plain store, beside the same build with the `seq_cst` store forced (`-DTS_MOVEABLES_HAZARD_SYMMETRIC`):
+
+| readers | 1 | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| by index, plain store (asymmetric barrier) | 340 | 699 | 1368 | 2461 |
+| `hazard_pointer` handle, plain store | 440 | 868 | 1711 | 3192 |
+| by index, `seq_cst` store | 127 | 263 | 522 | 953 |
+| `hazard_pointer` handle, `seq_cst` store | 133 | 252 | 476 | 1015 |
+
+The asymmetric barrier makes a protected read about three times cheaper: under 3 ns, and over three billion reads a second across eight readers. It moves the cost to the scan, which is why `scan_on_retire` scans sixteen times less often there: with a scan every 64 retires, the queue at 4 + 4 managed 0.37 million elements a second on Linux; every 1,024, it manages 3.0 million.
+
+Two million elements through each structure, in millions per second:
+
+| producers + consumers | 1 + 1 | 2 + 2 | 4 + 4 |
+|---|---:|---:|---:|
+| `michael_scott_queue` (its own domain) | 8.6 | 4.4 | 2.8 |
+| `michael_scott_queue` (static domain) | 8.4 | 4.5 | 2.9 |
+| `michael_scott_queue` (reclaimer thread) | 10.4 | 4.3 | 2.8 |
+| `boost::lockfree::queue` | 3.4 | 2.4 | 2.3 |
+| `mpmc_queue` (this library's bounded ring) | 78.5 | 8.7 | 4.7 |
+| `moodycamel::ConcurrentQueue` | 14.1 | 9.5 | 8.6 |
+| `std::mutex` + `std::deque` | 11.2 | 8.2 | 7.4 |
+| `treiber_stack` (its own domain) | 5.9 | 3.3 | 3.4 |
+| `treiber_stack` (static domain) | 6.9 | 3.6 | 3.2 |
+| `boost::lockfree::stack` | 4.9 | 2.9 | 2.5 |
+| `std::mutex` + `std::vector` | 10.7 | 8.4 | 7.6 |
+
+What these say, plainly:
+
+- Against the same algorithms in Boost.Lockfree, the queue is 1.2 to 2.5 times faster and the stack 1.1 to 1.4 times.
+- A queue with one head and one tail is one contended cache line at each end, whoever implements it, so throughput falls as threads are added. moodycamel's queue is faster because it is a different design (a sub-queue per producer, and no ordering between producers).
+- A mutex around a `std::deque` moves more elements per second than either lock-free queue at these thread counts. What the lock-free structures buy is not throughput: no thread ever waits for another, so a thread that is descheduled, or killed, while inside an operation cannot stall the rest. Choose them for that, and for readers, where the gap is two orders of magnitude.
+
+Folly's `hazptr` and `UMPMCQueue` are wired into the benchmark (`make bench-hazard HAZARD_FOLLY=1`) but have not been measured: Folly did not build on the reference machine.
+
+### How it is tested
+
+35 tests in the main suite, so every CI job runs them, MSVC's and the ThreadSanitizer and ASan jobs included:
+
+- **Every node accounted for:** a protected node survives a scan and an unprotected one does not; a thread's exit, a domain's destruction and a move each leave nothing lost and nothing leaked; a `Reclaim` may itself retire.
+- **Handles:** moved, swapped, handed to another thread and destroyed there, more of them at once than a block holds, and one destroyed late in its thread's exit.
+- **Under contention:** readers by index and by handle against two writers; four producers and four consumers with every element seen exactly once and, for the queue, each producer's elements in order.
+- **Linearizability:** 400 recorded histories of three threads per structure, each checked exhaustively against a sequential model (after Wing and Gong). The checker has its own test, which confirms it refuses a history a stack or queue could not have produced.
+- **Sanitizers:** clean under ThreadSanitizer and under ASan with UBSan on Linux, GCC 13 and Clang 18, five runs each, with the asymmetric barrier active in the ASan and plain builds.
 
 ## Memory-mapped storage (`mmap/`)
 
@@ -1069,6 +1214,7 @@ Working programs, not snippets. Each builds and runs with one make target, and m
 | [remote_compute_demo](demos/remote_compute/remote_compute_demo.cpp) | `make demo-remote` | remote `std::async` / `std::invoke` on named machines, over this library's TCP and thread pools: kernels dispatched by a compile-time perfect hash, a field-wise binary wire format refused on a signature mismatch, mutual HMAC-SHA256 authentication, long jobs with progress and cancel, health pings, sessions that survive a reconnect, and UDP discovery. The self-test puts the client and every worker in one process on 127.0.0.1, so CI runs the whole protocol on one runner. C++20 and POSIX (the library stays C++17); [details below](#remote-execution-demo) |
 | [tokenizer_bench](demos/tokenizer/tokenizer_bench.cpp) | `make bench-tokenizer` | byte-level BPE, the tokenizer of GPT-4 and its relatives, **token for token tiktoken's**: on GPT-4's vocabulary level with toktok, the fastest of the eleven encoders we raced, at 32 threads (1,922 MB/s) and on new text, second to it from 2 to 16 threads, and first on every measure with a vocabulary of your own. The split pattern written as code with an SSE2 fast path, a per-thread memo of short pieces, one long text cut at proved piece boundaries across [`parallel_for`](#parallel_for), on snicholls-core's merge. Checks every document against tiktoken before timing anything. C++20 (the library stays C++17); [details below](#bpe-tokenizer-demo) |
 | [collective_demo](demos/collective_demo.cpp) | `make demo-collective` | [collectives over TCP](#collectives-over-tcp-netcollectivehpp) as data-parallel training uses them: four processes connect a full mesh, broadcast rank 0's weights and run five steps of allreduce and SGD; every rank checks every sum against the sequential rank-order reference, bit for bit, and the weights stay identical everywhere. `collective_demo rank R host:port,...` runs one rank of a real job. C++20 and POSIX |
+| [hazard_pointer_demo](demos/hazard_pointer_demo.cpp) | `make demo-hazard` | [hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp) four ways, each with its throughput: a routing table replaced 5,000 times under four readers that never block; a pipeline of two lock-free queues and a buffer pool, held in a plain struct that is built in one place and moved to where it runs; the same workload with each thread reclaiming for itself and with a dedicated reclaimer thread; and a hazard pointer made on one thread and handed to another. It fails if a reader sees a freed table, a job is lost or repeated, or anything retired is left unreclaimed |
 | [time_master_demo](demos/time_master_demo.cpp) | `make demo-timemaster` | a production periodic-event scheduler (TimeMaster) rebuilt on [`event_loop`](#event_loop) in ~60 lines: closures at intervals, add-while-running from any thread, cancel by id, drift-free *and* burst-free cadence asserted, teardown measured in microseconds — and the whole scheduler is a moveable value, which its Boost.Asio ancestor never was |
 
 ### Remote execution demo
