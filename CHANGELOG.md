@@ -9,6 +9,28 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+### Added
+
+- **`harris_michael_list<T, Compare>`** (`concurrent/harris_michael_list.hpp`) and
+  **`lock_free_hash_map<Key, T, Hash, KeyEqual>`** (`concurrent/lock_free_hash_map.hpp`), both C++17, in the single
+  header, on hazard pointers, moveable under the rule of zero, with the domain and its reclamation a template
+  argument as for the stack and the queue.
+  - **The list** is a lock-free ordered set (Harris's marked links, as Michael adapted them to hazard pointers):
+    `insert`, `emplace`, `erase`, `contains`, `find`, `visit`, and `for_each` in order.
+  - **The map** is a split-ordered list (Shalev and Shavit): it doubles without moving an element, without a lock
+    and without stopping anybody. The bucket markers are the bucket array itself, so a lookup has one cache miss
+    fewer than the paper's layout; a bucket another thread is still setting up is entered from the one it split
+    off, so nobody waits; `insert_or_assign` replaces a value in one compare-and-swap, so a reader never finds the
+    key absent.
+  - **Throughput** (`make bench-hazard`, 100,000 keys, 90% lookups, macOS): 6.4 million operations a second on one
+    thread and 90.6 million on eight. `boost::concurrent_flat_map` is faster on one and two threads (14.8 and 22.0
+    million) and slower at eight (57.5 million); a `std::unordered_map` under a mutex manages 1.5 million at eight.
+  - **Tests:** 23 more in the main suite. Per-key accounting under six threads; keys that must never be missed
+    while neighbours churn, while the table doubles, and while their value is replaced; colliding hashes;
+    linearizability of 400 recorded histories each against a sequential map. Clean under ThreadSanitizer and ASan
+    with UBSan on Linux, GCC 13 and Clang 18.
+  - `make demo-hazard` gains a session table that grows under load and one side of an order book.
+
 ### Fixed
 
 - **`moveable_atomic<T*>` arithmetic** did not compile: `fetch_add`, `fetch_sub`, `+=` and `-=` took a `T` where

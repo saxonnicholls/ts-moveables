@@ -93,8 +93,65 @@ struct queue_model {
     }
 };
 
-template <typename Model>
-bool search(const std::vector<operation>& history, std::vector<bool>& done, std::size_t remaining, const Model& model)
+// An operation on a map (a set is a map whose values are ignored), and what it answered
+struct map_operation {
+    enum class kind { insert, assign, erase, find };
+    kind what = kind::find;
+    int key = 0;
+    int value = 0;              // given to insert and assign; answered by a find that found
+    bool ok = false;            // insert: was new. assign: was new. erase: was there. find: was there
+    std::uint64_t called = 0;
+    std::uint64_t returned = 0;
+};
+
+// Runs one operation and records it; `call` returns what the structure answered
+template <typename Call>
+map_operation record(map_operation op, Call&& call)
+{
+    op.called = stamp().fetch_add(1);
+    call(op);
+    op.returned = stamp().fetch_add(1);
+    return op;
+}
+
+// The sequential model: what a correct map does with one operation. Eight keys at most.
+struct map_model {
+    int value[8] = {};
+    bool present[8] = {};
+    bool apply(const map_operation& op)
+    {
+        const auto k = static_cast<std::size_t>(op.key);
+        switch (op.what) {
+        case map_operation::kind::insert:
+            if (present[k])
+                return !op.ok;
+            if (!op.ok)
+                return false;
+            present[k] = true;
+            value[k] = op.value;
+            return true;
+        case map_operation::kind::assign:
+            if (op.ok == present[k])
+                return false;
+            present[k] = true;
+            value[k] = op.value;
+            return true;
+        case map_operation::kind::erase:
+            if (op.ok != present[k])
+                return false;
+            present[k] = false;
+            return true;
+        case map_operation::kind::find:
+            if (op.ok != present[k])
+                return false;
+            return !op.ok || op.value == value[k];
+        }
+        return false;
+    }
+};
+
+template <typename Model, typename Op>
+bool search(const std::vector<Op>& history, std::vector<bool>& done, std::size_t remaining, const Model& model)
 {
     if (remaining == 0)
         return true;
@@ -117,8 +174,8 @@ bool search(const std::vector<operation>& history, std::vector<bool>& done, std:
     return false;
 }
 
-template <typename Model>
-bool linearizable(const std::vector<operation>& history)
+template <typename Model, typename Op>
+bool linearizable(const std::vector<Op>& history)
 {
     std::vector<bool> done(history.size(), false);
     return search(history, done, history.size(), Model{});

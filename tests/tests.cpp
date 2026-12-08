@@ -46,6 +46,7 @@ void run_transport_concept_tests();
 void run_transport_interface_tests();
 void run_random_tests();
 void run_hazard_pointer_tests();
+void run_hazard_structures_tests();
 void run_hazard_reclamation_concept_tests();
 void run_hazard_reclamation_interface_tests();
 
@@ -897,6 +898,7 @@ int main(int argc, char** argv)
         run_hazard_reclamation_concept_tests();
         run_hazard_reclamation_interface_tests();
         run_hazard_pointer_tests();
+        run_hazard_structures_tests();
         test_once_flag();
         test_semaphore();
         test_latch();
@@ -951,6 +953,7 @@ int main(int argc, char** argv)
     run_hazard_reclamation_concept_tests();
     run_hazard_reclamation_interface_tests();
     run_hazard_pointer_tests();
+    run_hazard_structures_tests();
 
     test_once_flag();
 

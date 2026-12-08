@@ -89,6 +89,7 @@ if(TS_MOVEABLES_BUILD_TESTS)
         tests/tests_global.cpp
         tests/tests_random.cpp
         tests/tests_hazard_pointer.cpp
+        tests/tests_hazard_structures.cpp
         tests/concepts/transport_delegate_test.cpp
         tests/concepts/hazard_reclamation_test.cpp
         tests/interfaces/transport_delegate_test.cpp

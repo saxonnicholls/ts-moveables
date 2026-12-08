@@ -4,7 +4,7 @@
 //
 //  Copyright 2010-2026 Saxon Herschel Nicholls
 //
-//  Thread Safe Moveables - hazard pointers at work, four ways, each with its throughput:
+//  Thread Safe Moveables - hazard pointers at work, six ways, each with its throughput:
 //
 //    1. A routing table that is replaced while it is being read (the C++26 interface: hazard_pointer_obj_base,
 //       make_hazard_pointer). Readers never block and never see a table that has been freed.
@@ -14,9 +14,13 @@
 //    3. Where reclamation runs: the same queue workload with each thread scanning for itself (scan_on_retire) and
 //       with a dedicated reclaimer thread (hand_over_batches), with the worst single pop each way.
 //    4. A hazard pointer made on one thread and handed to another, still protecting what it protected.
+//    5. A session table (lock_free_hash_map): sessions log in and out and their request counts are bumped while
+//       requests look them up, and the table grows from 16 buckets to thousands without stopping anybody.
+//    6. One side of an order book (harris_michael_list): price levels come and go near the touch while a reader
+//       walks the book in price order.
 //
 //  Prints what it does, and exits non-zero if a reader sees a broken table, a job is lost or repeated, a checksum
-//  is wrong, or anything retired is not reclaimed.
+//  is wrong, a session or a price level that should be there is missed, or anything retired is not reclaimed.
 //
 //      make demo-hazard
 //
@@ -31,7 +35,9 @@
 #include <utility>
 #include <vector>
 
+#include "concurrent/harris_michael_list.hpp"
 #include "concurrent/hazard_pointer.hpp"
+#include "concurrent/lock_free_hash_map.hpp"
 #include "concurrent/michael_scott_queue.hpp"
 #include "concurrent/treiber_stack.hpp"
 
@@ -352,6 +358,167 @@ void handle_changes_threads()
     expect(tables_alive.load() == 0, "a table was left behind");
 }
 
+// ---- 5. a session table that grows under load -----------------------------------------------------------------
+
+std::atomic<int> sessions_alive{0};
+
+struct session {
+    std::uint64_t user;
+    std::uint64_t token;                        // derived from the user: a session read after it was freed is wrong
+    std::atomic<std::uint64_t> requests{0};
+
+    explicit session(std::uint64_t u) : user(u), token(u * 0x9e3779b97f4a7c15ull) { ++sessions_alive; }
+    ~session()
+    {
+        token = 0;
+        --sessions_alive;
+    }
+};
+
+void session_table()
+{
+    constexpr std::uint64_t lasting = 20000;    // logged in for the whole run
+    constexpr int servers = 4;
+    constexpr int churners = 2;
+    constexpr int churn_each = 60000;
+    {
+        lock_free_hash_map<std::uint64_t, session> sessions;
+        const std::size_t buckets_before = sessions.bucket_count();
+        std::atomic<bool> stop{false};
+        std::atomic<std::uint64_t> served{0}, missed{0}, wrong{0};
+        std::atomic<std::uint64_t> logged_in{0};
+
+        std::vector<std::thread> threads;
+        // Requests: look a lasting session up and count the request on it, in place
+        for (int t = 0; t < servers; ++t)
+            threads.emplace_back([&, t] {
+                std::uint64_t x = std::uint64_t(t) + 1, n = 0, miss = 0, bad = 0;
+                while (!stop.load(std::memory_order_relaxed)) {
+                    x = x * 6364136223846793005ull + 1442695040888963407ull;
+                    const std::uint64_t have = logged_in.load(std::memory_order_acquire);
+                    if (have == 0)
+                        continue;
+                    const std::uint64_t user = (x >> 20) % have;
+                    const bool found = sessions.visit(user, [&](session& s) {
+                        if (s.user != user || s.token != user * 0x9e3779b97f4a7c15ull)
+                            ++bad;
+                        s.requests.fetch_add(1, std::memory_order_relaxed);
+                    });
+                    miss += found ? 0 : 1;
+                    ++n;
+                }
+                served.fetch_add(n);
+                missed.fetch_add(miss);
+                wrong.fetch_add(bad);
+            });
+        const auto t0 = clock_type::now();
+        // Logins: the lasting sessions arrive while requests are already being served, so the table grows under them
+        threads.emplace_back([&] {
+            for (std::uint64_t u = 0; u < lasting; ++u) {
+                sessions.emplace(u, u);
+                logged_in.store(u + 1, std::memory_order_release);
+            }
+        });
+        // Short sessions: log in, log out
+        for (int c = 0; c < churners; ++c)
+            threads.emplace_back([&, c] {
+                for (int i = 0; i < churn_each; ++i) {
+                    const std::uint64_t user = 1000000ull * std::uint64_t(c + 1) + std::uint64_t(i % 4096);
+                    sessions.emplace(user, user);
+                    sessions.erase(user);
+                }
+            });
+        for (std::size_t i = servers; i < threads.size(); ++i)
+            threads[i].join();
+        stop.store(true);
+        for (int t = 0; t < servers; ++t)
+            threads[std::size_t(t)].join();
+        const double elapsed = seconds_since(t0);
+
+        std::uint64_t counted = 0;
+        std::size_t walked = 0;
+        sessions.for_each([&](const std::uint64_t&, const session& s) {
+            counted += s.requests.load();
+            ++walked;
+        });
+        std::printf("5. a session table: %llu sessions logged in and %d short ones came and went while %d threads\n"
+                    "   served %.1f million requests a second; the table grew from %zu buckets to %zu and nobody waited\n",
+                    (unsigned long long)lasting, churners * churn_each, servers, double(served.load()) / elapsed / 1e6,
+                    buckets_before, sessions.bucket_count());
+        expect(missed.load() == 0, "a request missed a session that was logged in");
+        expect(wrong.load() == 0, "a request read a session that was not its own");
+        expect(sessions.size() == lasting && walked == lasting, "the sessions left are not the lasting ones");
+        expect(counted == served.load(), "the request counts do not add up to the requests served");
+        expect(sessions.bucket_count() > buckets_before, "the table did not grow");
+    }
+    expect(sessions_alive.load() == 0, "a session was left behind");
+}
+
+// ---- 6. one side of an order book -----------------------------------------------------------------------------
+
+void order_book()
+{
+    constexpr int levels = 48;                  // resting levels at even prices, for the whole run
+    constexpr int makers = 2;
+    constexpr int each = 150000;
+    harris_michael_list<int> asks;
+    for (int i = 0; i < levels; ++i)
+        asks.insert(10000 + 2 * i);
+
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> walks{0};
+    std::atomic<int> broken{0};
+    // A reader walks the book from the best price up, as a quote would
+    std::thread reader([&] {
+        std::uint64_t n = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            int previous = 0, resting = 0;
+            asks.for_each([&](const int& price) {
+                if (price <= previous)
+                    ++broken;                   // out of order, or seen twice
+                previous = price;
+                if (price % 2 == 0)
+                    ++resting;
+            });
+            if (resting != levels)
+                ++broken;                       // a resting level was missed
+            ++n;
+        }
+        walks.store(n);
+    });
+    const auto t0 = clock_type::now();
+    std::vector<std::thread> threads;
+    std::atomic<long> net{0};
+    // Makers add and cancel levels at the odd prices between
+    for (int m = 0; m < makers; ++m)
+        threads.emplace_back([&, m] {
+            std::uint32_t x = std::uint32_t(m) + 1;
+            long mine = 0;
+            for (int i = 0; i < each; ++i) {
+                x = x * 1664525u + 1013904223u;
+                const int price = 10001 + 2 * int((x >> 8) % levels);
+                if ((x >> 30) & 1u)
+                    mine += asks.insert(price) ? 1 : 0;
+                else
+                    mine -= asks.erase(price) ? 1 : 0;
+            }
+            net.fetch_add(mine);
+        });
+    for (auto& t : threads)
+        t.join();
+    const double elapsed = seconds_since(t0);
+    stop.store(true);
+    reader.join();
+
+    long left = 0;
+    asks.for_each([&](const int&) { ++left; });
+    std::printf("6. an order book side: %d makers added and cancelled levels %.2f million times a second while a reader\n"
+                "   walked all %d resting levels in price order %.2f million times a second\n",
+                makers, double(makers) * each / elapsed / 1e6, levels, double(walks.load()) / elapsed / 1e6);
+    expect(broken.load() == 0, "a walk saw the book out of order, or missed a resting level");
+    expect(left == levels + net.load(), "the levels left are not the ones added and not cancelled");
+}
+
 } // namespace
 
 int main()
@@ -363,6 +530,8 @@ int main()
     run_pipeline();
     where_reclamation_runs();
     handle_changes_threads();
+    session_table();
+    order_book();
     if (failures != 0) {
         std::printf("\n%d check(s) failed\n", failures);
         return 1;

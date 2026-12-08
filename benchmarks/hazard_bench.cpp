@@ -4,7 +4,7 @@
 //
 //  Copyright 2010-2026 Saxon Herschel Nicholls
 //
-//  Thread Safe Moveables - throughput of the hazard pointers and of the two structures built on them, against the
+//  Thread Safe Moveables - throughput of the hazard pointers and of the structures built on them, against the
 //  known libraries and against what one would otherwise write.
 //
 //    1. Protecting a read. Reader threads read one shared object that a writer replaces 10,000 times a second:
@@ -14,8 +14,10 @@
 //       library's bounded mpmc_queue, boost::lockfree::queue, moodycamel::ConcurrentQueue, Folly's
 //       UnboundedQueue, and a mutex around std::deque. Millions of elements per second through the queue.
 //    3. The stack. treiber_stack against boost::lockfree::stack and a mutex around std::vector.
+//    4. The map. lock_free_hash_map against boost::concurrent_flat_map and std::unordered_map under a mutex and
+//       under a shared_mutex: 100,000 keys, lookups mixed with inserts and erases, 1 to 8 threads.
 //
-//      make bench-hazard                   (Boost.Lockfree is used when its headers are found)
+//      make bench-hazard                   (Boost is used when its headers are found)
 //      make bench-hazard HAZARD_FOLLY=1    (adds Folly; needs libfolly)
 //
 //  Prints Markdown tables. The first line says which reader barrier this process got (concurrent/hazard_pointer.hpp).
@@ -32,9 +34,11 @@
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "concurrent/hazard_pointer.hpp"
+#include "concurrent/lock_free_hash_map.hpp"
 #include "concurrent/michael_scott_queue.hpp"
 #include "concurrent/mpmc_queue.hpp"
 #include "concurrent/treiber_stack.hpp"
@@ -46,6 +50,10 @@
 #include <boost/lockfree/queue.hpp>
 #include <boost/lockfree/stack.hpp>
 #define TS_BENCH_BOOST 1
+#endif
+#if __has_include(<boost/unordered/concurrent_flat_map.hpp>)
+#include <boost/unordered/concurrent_flat_map.hpp>
+#define TS_BENCH_BOOST_MAP 1
 #endif
 #endif
 #if defined(TS_BENCH_FOLLY)
@@ -395,6 +403,132 @@ void transfer_row(const char* name)
     std::fflush(stdout);
 }
 
+// ---- 4. the map -------------------------------------------------------------------------------------------------
+
+constexpr std::uint64_t map_keys = 100000;      // always present, and looked up
+constexpr std::uint64_t map_spare = 100000;     // above them: inserted and erased
+
+// Millions of operations per second across `threads` threads; read_percent of them look up a key that is there,
+// the rest insert or erase one of the spare keys
+template <typename Adapter>
+double map_throughput(int threads, unsigned read_percent)
+{
+    Adapter m;
+    for (std::uint64_t k = 0; k < map_keys; ++k)
+        m.insert(k, k);
+    std::atomic<bool> go{false}, stop{false};
+    std::atomic<std::uint64_t> total{0}, missed{0};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < threads; ++t)
+        ts.emplace_back([&, t] {
+            std::uint64_t x = std::uint64_t(t) * 0x9e3779b97f4a7c15ull + 1, n = 0, miss = 0;
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            while (!stop.load(std::memory_order_relaxed)) {
+                for (int i = 0; i < 64; ++i) {
+                    x = x * 6364136223846793005ull + 1442695040888963407ull;
+                    const std::uint64_t r = x >> 24;
+                    if (r % 100 < read_percent) {
+                        std::uint64_t v = 0;
+                        if (!m.find(r / 100 % map_keys, v))
+                            ++miss;
+                    } else if ((r / 100) & 1u) {
+                        m.insert(map_keys + r / 200 % map_spare, r);
+                    } else {
+                        m.erase(map_keys + r / 200 % map_spare);
+                    }
+                }
+                n += 64;
+            }
+            total.fetch_add(n);
+            missed.fetch_add(miss);
+        });
+    const auto t0 = clock_type::now();
+    go.store(true, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    stop.store(true);
+    const double elapsed = seconds_since(t0);
+    for (auto& t : ts)
+        t.join();
+    if (missed.load() != 0)
+        std::printf("(a lookup missed a key that is always present)\n");
+    return double(total.load()) / elapsed / 1e6;
+}
+
+struct our_map {
+    lock_free_hash_map<std::uint64_t, std::uint64_t> m;
+    bool find(std::uint64_t k, std::uint64_t& v) { return m.visit(k, [&](const std::uint64_t& found) { v = found; }); }
+    void insert(std::uint64_t k, std::uint64_t v) { m.emplace(k, v); }
+    void erase(std::uint64_t k) { m.erase(k); }
+};
+struct our_map_sized {
+    lock_free_hash_map<std::uint64_t, std::uint64_t> m{map_keys};
+    bool find(std::uint64_t k, std::uint64_t& v) { return m.visit(k, [&](const std::uint64_t& found) { v = found; }); }
+    void insert(std::uint64_t k, std::uint64_t v) { m.emplace(k, v); }
+    void erase(std::uint64_t k) { m.erase(k); }
+};
+template <typename Mutex, typename ReadLock>
+struct locked_map {
+    Mutex mutex;
+    std::unordered_map<std::uint64_t, std::uint64_t> m;
+    bool find(std::uint64_t k, std::uint64_t& v)
+    {
+        ReadLock lock(mutex);
+        const auto it = m.find(k);
+        if (it == m.end())
+            return false;
+        v = it->second;
+        return true;
+    }
+    void insert(std::uint64_t k, std::uint64_t v)
+    {
+        std::lock_guard<Mutex> lock(mutex);
+        m.emplace(k, v);
+    }
+    void erase(std::uint64_t k)
+    {
+        std::lock_guard<Mutex> lock(mutex);
+        m.erase(k);
+    }
+};
+using mutex_map = locked_map<std::mutex, std::lock_guard<std::mutex>>;
+using shared_mutex_map = locked_map<std::shared_mutex, std::shared_lock<std::shared_mutex>>;
+#if defined(TS_BENCH_BOOST_MAP)
+struct boost_map {
+    boost::concurrent_flat_map<std::uint64_t, std::uint64_t> m;
+    bool find(std::uint64_t k, std::uint64_t& v)
+    {
+        return m.cvisit(k, [&](const auto& kv) { v = kv.second; }) != 0;
+    }
+    void insert(std::uint64_t k, std::uint64_t v) { m.emplace(k, v); }
+    void erase(std::uint64_t k) { m.erase(k); }
+};
+#endif
+
+template <typename Adapter>
+void map_row(const char* name, unsigned read_percent)
+{
+    std::printf("| %s |", name);
+    for (const int threads : {1, 2, 4, 8})
+        std::printf(" %.1f |", median_of(3, [&] { return map_throughput<Adapter>(threads, read_percent); }));
+    std::printf("\n");
+    std::fflush(stdout);
+}
+
+void map_table(unsigned read_percent)
+{
+    std::printf("\nMap, millions of operations per second, %u%% lookups and %u%% inserts and erases (%llu keys):\n\n",
+                read_percent, 100 - read_percent, (unsigned long long)map_keys);
+    std::printf("| threads | 1 | 2 | 4 | 8 |\n|---|---:|---:|---:|---:|\n");
+    map_row<our_map>("`lock_free_hash_map`", read_percent);
+    map_row<our_map_sized>("`lock_free_hash_map` (sized ahead)", read_percent);
+#if defined(TS_BENCH_BOOST_MAP)
+    map_row<boost_map>("`boost::concurrent_flat_map`", read_percent);
+#endif
+    map_row<shared_mutex_map>("`std::shared_mutex` + `std::unordered_map`", read_percent);
+    map_row<mutex_map>("`std::mutex` + `std::unordered_map`", read_percent);
+}
+
 } // namespace
 
 int main()
@@ -438,5 +572,9 @@ int main()
     transfer_row<boost_stack>("`boost::lockfree::stack`");
 #endif
     transfer_row<mutex_vector>("`std::mutex` + `std::vector`");
+
+    map_table(100);
+    map_table(90);
+    map_table(50);
     return 0;
 }

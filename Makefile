@@ -7,7 +7,7 @@
 #   make tsan    build and run the unit tests under ThreadSanitizer
 #   make asan    build and run the unit tests under Address+UB Sanitizers
 #   make demo    build and run the demo (same code as the Xcode target)
-#   make demo-hazard  hazard pointers: a table replaced under readers, a pipeline, where reclamation runs
+#   make demo-hazard  hazard pointers: a table replaced under readers, a pipeline, a session table, an order book
 #   make demo-remote  remote execution: client and workers over loopback (C++20, POSIX)
 #   make test-collective  allreduce, broadcast, barrier and all-to-all over TCP (C++20, POSIX)
 #   make single-include  write single_include/ts_moveables.hpp and ts_http_server.hpp (git-ignored)
@@ -475,7 +475,7 @@ bench-random: build/random_bench
 
 # Hazard pointers (concurrent/hazard_pointer.hpp) and the structures built on them. Their tests are in the main
 # suite (and so under `make tsan` and `make asan`). The demo is C++17 and verifies itself. The benchmark compares
-# with Boost.Lockfree when its headers are found (BOOST_INC to say where), moodycamel (benchmarks/third_party), and
+# with Boost (Lockfree, concurrent_flat_map) when its headers are found (BOOST_INC to say where), moodycamel (benchmarks/third_party), and
 # Folly with HAZARD_FOLLY=1 (FOLLY_LIBS to say what to link).
 build/hazard_pointer_demo: demos/hazard_pointer_demo.cpp $(HEADERS) | build
 	$(CXX) $(CORE_INC) -ITSMoveables -std=c++17 -Wall -Wextra -pedantic -O2 $(EXTRA_FLAGS) -pthread \
