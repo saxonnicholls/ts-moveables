@@ -42,6 +42,7 @@
 #include "concurrent/michael_scott_queue.hpp"
 #include "concurrent/mpmc_queue.hpp"
 #include "concurrent/treiber_stack.hpp"
+#include "moveable/atomic_smart_ptr.hpp"
 
 #include "concurrentqueue.h"
 
@@ -194,6 +195,61 @@ struct by_shared_ptr {
         std::atomic_store(&shared, std::move(c));
     }
 };
+
+// The atomic smart pointers (moveable/atomic_smart_ptr.hpp)
+struct by_atomic_unique {
+    moveable_atomic_unique_ptr<config> current = moveable_atomic_unique_ptr<config>::make();
+    struct handle {
+        by_atomic_unique& s;
+        std::uint64_t read() { return s.current.load()->version; }
+    };
+    handle reader() { return handle{*this}; }
+    void publish(std::uint64_t v)
+    {
+        auto c = std::make_unique<config>();
+        c->version = v;
+        current.store(std::move(c));
+    }
+};
+struct by_atomic_shared {
+    moveable_atomic_shared_ptr<config> current{std::make_shared<config>()};
+    void publish(std::uint64_t v)
+    {
+        auto c = std::make_shared<config>();
+        c->version = v;
+        current.store(std::move(c));
+    }
+};
+struct by_atomic_shared_load : by_atomic_shared {
+    struct handle {
+        by_atomic_shared& s;
+        std::uint64_t read() { return s.current.load()->version; }
+    };
+    handle reader() { return handle{*this}; }
+};
+struct by_atomic_shared_protect : by_atomic_shared {
+    struct handle {
+        by_atomic_shared& s;
+        std::uint64_t read() { return s.current.protect()->version; }
+    };
+    handle reader() { return handle{*this}; }
+};
+#if defined(__cpp_lib_atomic_shared_ptr)
+struct by_std_atomic_shared {
+    std::atomic<std::shared_ptr<config>> current{std::make_shared<config>()};
+    struct handle {
+        by_std_atomic_shared& s;
+        std::uint64_t read() { return s.current.load()->version; }
+    };
+    handle reader() { return handle{*this}; }
+    void publish(std::uint64_t v)
+    {
+        auto c = std::make_shared<config>();
+        c->version = v;
+        current.store(std::move(c));
+    }
+};
+#endif
 
 struct by_shared_mutex {
     std::shared_mutex mutex;
@@ -545,6 +601,12 @@ int main()
     read_row<by_handle>("`hazard_pointer` handle (the C++26 interface)");
 #if defined(TS_BENCH_FOLLY)
     read_row<by_folly>("`folly::hazptr_holder`");
+#endif
+    read_row<by_atomic_unique>("`moveable_atomic_unique_ptr::load`");
+    read_row<by_atomic_shared_protect>("`moveable_atomic_shared_ptr::protect` (no reference taken)");
+    read_row<by_atomic_shared_load>("`moveable_atomic_shared_ptr::load` (a `shared_ptr`)");
+#if defined(__cpp_lib_atomic_shared_ptr)
+    read_row<by_std_atomic_shared>("`std::atomic<std::shared_ptr>::load`");
 #endif
     read_row<by_shared_ptr>("`std::atomic_load` of a `shared_ptr`");
     read_row<by_shared_mutex>("`std::shared_mutex`, shared lock");

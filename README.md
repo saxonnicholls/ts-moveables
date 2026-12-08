@@ -9,7 +9,7 @@ We often need to move, so called "immovable" objects in C++ such as atomics, mut
 - **[`synchronized<T>`](#synchronizedt)** — a value bonded to its mutex, reachable only under the lock, plus ready-made thread-safe heterogeneous containers (variant / tuple / any / type map / bag)
 - **[`circular_buffer`](#circular_buffer)** — a wait-free SPSC ring with two honest cache-line-separated atomics; ~2 ns/op batched
 - **[`disruptor`](#disruptor)** — the LMAX pattern: pre-allocated events, consumer dependency graphs, batch consumption, single **and** multi-producer; ~1 ns/event batched
-- **[hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp)** — safe memory reclamation for lock-free structures: the C++26 `<hazard_pointer>` interface member for member, plus domains that are moveable values, handles that cross threads, a reader path that is a plain store where the operating system allows it, and a choice of where reclamation runs. On them, an unbounded lock-free stack and queue, an ordered list, and a hash map that grows without moving anything
+- **[hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp)** — safe memory reclamation for lock-free structures: the C++26 `<hazard_pointer>` interface member for member, plus domains that are moveable values, handles that cross threads, a reader path that is a plain store where the operating system allows it, and a choice of where reclamation runs. On them, an unbounded lock-free stack and queue, an ordered list, a hash map that grows without moving anything, and atomic `unique_ptr` and `shared_ptr` whose readers take no lock and no reference
 - **[`intern_pool`](#intern_pool)** — content-addressed interning: identical values collapse to one shared, immutable instance (equal data ⇒ one pointer), self-cleaning via weak references, collision-safe by exact compare
 - **[`moveable_signal`](#moveable_signal)** — thread-safe signal/slot whose connections survive moves, with no lock held while slots run
 - **[`event_loop`](#event_loop)** — a clean, typed POSIX reactor (epoll / kqueue) whose dispatch is signals: handler lifetimes safe by construction, moveable watches and timers, replayable by design
@@ -131,6 +131,7 @@ Moved-from objects are always left valid and usable.
 | Header | Type | Wraps / replaces | Copy | Move |
 |---|---|---|---|---|
 | `moveable/atomic.hpp` | `moveable_atomic<T>` (+ aliases such as `moveable_atomic_int`) | `std::atomic<T>` | value | value |
+| `moveable/atomic_smart_ptr.hpp` | `moveable_atomic_unique_ptr<T>`, `moveable_atomic_shared_ptr<T>`, `protected_ptr<T>` | (no `std::atomic<std::unique_ptr>` exists) / C++20 `std::atomic<std::shared_ptr<T>>` | shares (`shared`) / — (`unique`) | takes the pointer, source null |
 | `moveable/atomic.hpp` | `moveable_atomic_flag` | `std::atomic_flag` (built on `std::atomic<bool>`) | value | value |
 | `moveable/mutex.hpp` | `moveable_mutex<M>` (+ aliases for recursive / timed / shared / shared timed) | any std mutex | — | checked |
 | `moveable/spin_lock.hpp` | `moveable_spin_lock` | the classic `std::atomic_flag` spin lock | — | checked |
@@ -510,6 +511,46 @@ What both promise, and what they do not:
 
 **Which map?** For a map behind one lock that is rarely contended, `synchronized<std::unordered_map>` is simpler and faster on one thread. `boost::concurrent_flat_map` is faster on one or two threads (open addressing: one cache miss, not a chain of them) and locks a group of slots for each operation. Choose `lock_free_hash_map` when many threads read, when a thread must never wait for another (it may be descheduled, or killed, mid-operation), or when the table must grow under load without a pause.
 
+### Atomic smart pointers (`moveable/atomic_smart_ptr.hpp`)
+
+`moveable_atomic<T>` wraps `std::atomic<T>`, which holds only trivially copyable types, so it cannot hold an owner. The standard does not fill the gap: `std::atomic<std::shared_ptr<T>>` is C++20, is missing from some standard libraries, and where it exists a load takes a lock or spins on a bit of the pointer; `std::atomic<std::unique_ptr<T>>` does not exist at all, because nothing a load returned could be safe once another thread stores. Hazard pointers are what makes both possible:
+
+```cpp
+snicholls::moveable_atomic_unique_ptr<config> current = snicholls::moveable_atomic_unique_ptr<config>::make(args);
+
+auto c = current.load();                       // protected_ptr<config>: safe to use until c goes
+use(c->limit);
+
+current.store(std::make_unique<config>(next)); // the old one is destroyed when no reader holds it
+current.update([](const config* old) {         // read, copy, replace; runs again if another writer got in first
+    return std::make_unique<config>(*old, change);
+});
+
+snicholls::moveable_atomic_shared_ptr<config> shared(std::make_shared<config>(args));
+std::shared_ptr<config> mine = shared.load();  // std::atomic<std::shared_ptr>'s interface, on C++17
+auto view = shared.protect();                  // or look without taking a reference at all
+```
+
+| | `moveable_atomic_unique_ptr<T, D>` | `moveable_atomic_shared_ptr<T>` |
+|---|---|---|
+| **Standard equivalent** | none | C++20 `std::atomic<std::shared_ptr<T>>`: `load`, `store`, `exchange`, `compare_exchange_weak` and `_strong`, conversion, assignment. One test body runs against both. Not provided: `wait` and `notify` |
+| **A reader gets** | `load()`: a `protected_ptr<T>`, which keeps that one object alive while it lives. It moves, to another thread too, and may outlive the atomic pointer | `load()`: a `shared_ptr` of its own. `protect()`: a `protected_ptr<T>`, with no reference count touched |
+| **A reader costs** | one published hazard slot; nothing other threads read is written | `load()` writes the reference count, a line every reader shares. `protect()` costs what the unique pointer's `load()` does |
+| **A writer** | `store`, `emplace`, `reset`, `compare_exchange(expected_view, desired)`, `update(f)` | `store`, `exchange`, `compare_exchange` |
+| **Move** | takes the pointer; the source is null, as a moved `unique_ptr` is | takes the pointer; the source is null |
+| **Copy** | not copyable | shares the object, as copying a `shared_ptr` does |
+| **Size** | one pointer | one pointer |
+
+What to know before using them:
+
+- **There is no `exchange` or `release` that returns a `unique_ptr`.** A reader may still be using the old object, so nobody can be handed sole ownership of it. That is the reason the standard has no atomic `unique_ptr`; here the old object goes to the hazard domain instead.
+- **A replaced object is destroyed a little later, not at the store:** once no reader holds it, on a thread that stores. At most 16 wait per storing thread; the bound is the `Reclamation` template argument (`scan_every<1>` for the tightest), and `collect()` reclaims now. For the shared pointer the same applies to dropping the old reference; `exchange()` hands it back to you immediately if you need it dropped now.
+- **`emplace()` and `make()` put the object beside the pointer's own record,** which saves a reader one cache miss over adopting a `unique_ptr`.
+- **The deleter must be stateless,** as `std::default_delete` is.
+- **Moves are unchecked,** as everywhere in this library: move or assign only when no other thread is storing to the target. Readers may hold `protected_ptr`s across a move.
+
+**Which one?** `moveable_atomic_unique_ptr` when one place owns the object and everyone else only looks: a configuration, a routing table, a snapshot. `moveable_atomic_shared_ptr` when readers must keep the object beyond a scope, or when the code is already written to `std::atomic<std::shared_ptr>`; and then prefer `protect()` wherever the reader only looks.
+
 ### Hazard pointer throughput
 
 `make bench-hazard`, on the 16-core Intel Xeon W this library is developed on, macOS, Apple Clang `-O3`, while the machine was busy with other work. Treat the numbers as relative and rerun on your own hardware.
@@ -518,12 +559,15 @@ Protected reads of one shared object while a writer replaces it 10,000 times a s
 
 | readers | 1 | 2 | 4 | 8 |
 |---|---:|---:|---:|---:|
-| hazard slot by index (`local().protect`) | 127 | 243 | 482 | 899 |
-| `hazard_pointer` handle (the C++26 interface) | 134 | 251 | 478 | 908 |
-| `std::atomic_load` of a `shared_ptr` | 25 | 12 | 11 | 11 |
-| `std::shared_mutex`, shared lock | 18 | 9 | 8 | 7 |
+| hazard slot by index (`local().protect`) | 143 | 281 | 559 | 1024 |
+| `hazard_pointer` handle (the C++26 interface) | 140 | 273 | 571 | 1130 |
+| `moveable_atomic_unique_ptr::load` | 79 | 159 | 302 | 601 |
+| `moveable_atomic_shared_ptr::protect` (no reference taken) | 80 | 156 | 309 | 601 |
+| `moveable_atomic_shared_ptr::load` (a `shared_ptr`) | 44 | 23 | 22 | 22 |
+| `std::atomic_load` of a `shared_ptr` | 31 | 12 | 13 | 13 |
+| `std::shared_mutex`, shared lock | 17 | 9 | 9 | 9 |
 
-A protected read costs about 8 ns and scales linearly, because readers write only their own cache line. `shared_ptr` and `shared_mutex` get slower as readers are added, because every reader writes the same one. At eight readers that is a factor of 80 and more.
+A protected read costs about 7 ns and scales linearly, because readers write only their own cache line. `shared_ptr` and `shared_mutex` get slower as readers are added, because every reader writes the same one. At eight readers that is a factor of 80 and more. The atomic smart pointers sit between: a `load` that returns a `protected_ptr` takes a slot and gives it back each time, about 13 ns, and scales the same way. `moveable_atomic_shared_ptr::load` hands out a real `shared_ptr`, so it shares the reference count as the standard's does; it is still about twice as fast, because it takes no lock.
 
 The same benchmark on Linux (Ubuntu 24.04 in Docker on the same machine, GCC 13 `-O3`), where readers get the plain store, beside the same build with the `seq_cst` store forced (`-DTS_MOVEABLES_HAZARD_SYMMETRIC`):
 
@@ -589,12 +633,13 @@ Folly's `hazptr` and `UMPMCQueue` are wired into the benchmark (`make bench-haza
 
 ### How it is tested
 
-58 tests in the main suite, so every CI job runs them, MSVC's and the ThreadSanitizer and ASan jobs included:
+69 tests in the main suite, so every CI job runs them, MSVC's and the ThreadSanitizer and ASan jobs included:
 
 - **Every node accounted for:** a protected node survives a scan and an unprotected one does not; a thread's exit, a domain's destruction and a move each leave nothing lost and nothing leaked; a `Reclaim` may itself retire.
 - **Handles:** moved, swapped, handed to another thread and destroyed there, more of them at once than a block holds, and one destroyed late in its thread's exit.
 - **Under contention:** readers by index and by handle against two writers; four producers and four consumers with every element seen exactly once and, for the queue, each producer's elements in order.
 - **The list and the map:** for every key, successful inserts minus successful erases across six threads equals what is left; a key that is never removed is never missed while its neighbours churn, while three writers make the table double, and while its value is replaced 120,000 times; 300 keys sharing one hash, and sharing sixteen.
+- **The atomic smart pointers:** every object destroyed exactly once and never while a `protected_ptr` holds it, across a store, a move, another thread and the end of the pointer itself; `std::atomic<std::shared_ptr>`'s contract as one test body, run against the standard's too where there is one; reference counts after every operation; four threads incrementing through `update` and through `compare_exchange` with nothing lost.
 - **Linearizability:** 400 recorded histories of three threads per structure, each checked exhaustively against a sequential model (after Wing and Gong): a stack, a queue, and a map for the list and the hash map, once more with every key given the same hash. The checker has its own tests, which confirm it refuses histories a stack, a queue or a map could not have produced.
 - **Sanitizers:** clean under ThreadSanitizer and under ASan with UBSan on Linux, GCC 13 and Clang 18, five runs each, with the asymmetric barrier active in the ASan and plain builds.
 
@@ -1318,7 +1363,7 @@ Working programs, not snippets. Each builds and runs with one make target, and m
 | [remote_compute_demo](demos/remote_compute/remote_compute_demo.cpp) | `make demo-remote` | remote `std::async` / `std::invoke` on named machines, over this library's TCP and thread pools: kernels dispatched by a compile-time perfect hash, a field-wise binary wire format refused on a signature mismatch, mutual HMAC-SHA256 authentication, long jobs with progress and cancel, health pings, sessions that survive a reconnect, and UDP discovery. The self-test puts the client and every worker in one process on 127.0.0.1, so CI runs the whole protocol on one runner. C++20 and POSIX (the library stays C++17); [details below](#remote-execution-demo) |
 | [tokenizer_bench](demos/tokenizer/tokenizer_bench.cpp) | `make bench-tokenizer` | byte-level BPE, the tokenizer of GPT-4 and its relatives, **token for token tiktoken's**: on GPT-4's vocabulary level with toktok, the fastest of the eleven encoders we raced, at 32 threads (1,922 MB/s) and on new text, second to it from 2 to 16 threads, and first on every measure with a vocabulary of your own. The split pattern written as code with an SSE2 fast path, a per-thread memo of short pieces, one long text cut at proved piece boundaries across [`parallel_for`](#parallel_for), on snicholls-core's merge. Checks every document against tiktoken before timing anything. C++20 (the library stays C++17); [details below](#bpe-tokenizer-demo) |
 | [collective_demo](demos/collective_demo.cpp) | `make demo-collective` | [collectives over TCP](#collectives-over-tcp-netcollectivehpp) as data-parallel training uses them: four processes connect a full mesh, broadcast rank 0's weights and run five steps of allreduce and SGD; every rank checks every sum against the sequential rank-order reference, bit for bit, and the weights stay identical everywhere. `collective_demo rank R host:port,...` runs one rank of a real job. C++20 and POSIX |
-| [hazard_pointer_demo](demos/hazard_pointer_demo.cpp) | `make demo-hazard` | [hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp) six ways, each with its throughput: a routing table replaced 5,000 times under four readers that never block; a pipeline of two lock-free queues and a buffer pool, held in a plain struct that is built in one place and moved to where it runs; the same workload with each thread reclaiming for itself and with a dedicated reclaimer thread; a hazard pointer made on one thread and handed to another; a session table (`lock_free_hash_map`) that grows from 16 buckets to 16,384 while four threads serve requests from it; and one side of an order book (`harris_michael_list`) walked in price order while levels come and go. It fails if a reader sees a freed table, a job is lost or repeated, a session or a price level that should be there is missed, or anything retired is left unreclaimed |
+| [hazard_pointer_demo](demos/hazard_pointer_demo.cpp) | `make demo-hazard` | [hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp) seven ways, each with its throughput: a routing table replaced 5,000 times under four readers that never block; a pipeline of two lock-free queues and a buffer pool, held in a plain struct that is built in one place and moved to where it runs; the same workload with each thread reclaiming for itself and with a dedicated reclaimer thread; a hazard pointer made on one thread and handed to another; a session table (`lock_free_hash_map`) that grows from 16 buckets to 16,384 while four threads serve requests from it; one side of an order book (`harris_michael_list`) walked in price order while levels come and go; and settings behind `moveable_atomic_unique_ptr` and `moveable_atomic_shared_ptr`, read by four threads while two replace them. It fails if a reader sees a freed table, a job is lost or repeated, a session or a price level that should be there is missed, or anything retired is left unreclaimed |
 | [time_master_demo](demos/time_master_demo.cpp) | `make demo-timemaster` | a production periodic-event scheduler (TimeMaster) rebuilt on [`event_loop`](#event_loop) in ~60 lines: closures at intervals, add-while-running from any thread, cancel by id, drift-free *and* burst-free cadence asserted, teardown measured in microseconds — and the whole scheduler is a moveable value, which its Boost.Asio ancestor never was |
 
 ### Remote execution demo

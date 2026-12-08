@@ -4,7 +4,7 @@
 //
 //  Copyright 2010-2026 Saxon Herschel Nicholls
 //
-//  Thread Safe Moveables - hazard pointers at work, six ways, each with its throughput:
+//  Thread Safe Moveables - hazard pointers at work, seven ways, each with its throughput:
 //
 //    1. A routing table that is replaced while it is being read (the C++26 interface: hazard_pointer_obj_base,
 //       make_hazard_pointer). Readers never block and never see a table that has been freed.
@@ -18,6 +18,9 @@
 //       requests look them up, and the table grows from 16 buckets to thousands without stopping anybody.
 //    6. One side of an order book (harris_michael_list): price levels come and go near the touch while a reader
 //       walks the book in price order.
+//    7. Settings behind the atomic smart pointers: a moveable_atomic_unique_ptr read by four threads while two
+//       others change it with update(), and the same through a moveable_atomic_shared_ptr with load() and with
+//       protect(). The service that holds them is a plain struct, moved after it is built.
 //
 //  Prints what it does, and exits non-zero if a reader sees a broken table, a job is lost or repeated, a checksum
 //  is wrong, a session or a price level that should be there is missed, or anything retired is not reclaimed.
@@ -40,6 +43,7 @@
 #include "concurrent/lock_free_hash_map.hpp"
 #include "concurrent/michael_scott_queue.hpp"
 #include "concurrent/treiber_stack.hpp"
+#include "moveable/atomic_smart_ptr.hpp"
 
 using namespace snicholls;
 using clock_type = std::chrono::steady_clock;
@@ -519,6 +523,112 @@ void order_book()
     expect(left == levels + net.load(), "the levels left are not the ones added and not cancelled");
 }
 
+// ---- 7. settings behind the atomic smart pointers --------------------------------------------------------------
+
+std::atomic<int> settings_alive{0};
+
+struct settings {
+    std::uint64_t revision = 0;
+    std::uint64_t limits[8] = {};
+    std::uint64_t checksum = 0;
+
+    explicit settings(std::uint64_t r) : revision(r)
+    {
+        for (std::uint64_t i = 0; i < 8; ++i) {
+            limits[i] = r * 1000003u + i;
+            checksum += limits[i];
+        }
+        ++settings_alive;
+    }
+    settings(const settings&) = delete;
+    ~settings()
+    {
+        checksum = 0xdead;
+        --settings_alive;
+    }
+    bool intact() const noexcept
+    {
+        std::uint64_t sum = 0;
+        for (std::uint64_t l : limits)
+            sum += l;
+        return sum == checksum;
+    }
+};
+
+// No special members: it moves because its members do
+struct service {
+    moveable_atomic_unique_ptr<settings> owned;
+    moveable_atomic_shared_ptr<settings> shared;
+};
+
+// Readers call read(svc) until the writers have finished; returns millions of reads a second
+template <typename Read>
+double read_while_written(service& svc, Read read, std::atomic<int>& broken)
+{
+    constexpr int readers = 4;
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> reads{0};
+    std::vector<std::thread> threads;
+    for (int r = 0; r < readers; ++r)
+        threads.emplace_back([&] {
+            std::uint64_t n = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                if (!read(svc))
+                    ++broken;
+                ++n;
+            }
+            reads.fetch_add(n);
+        });
+    const auto t0 = clock_type::now();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    stop.store(true);
+    const double elapsed = seconds_since(t0);
+    for (auto& t : threads)
+        t.join();
+    return double(reads.load()) / elapsed / 1e6;
+}
+
+void atomic_settings()
+{
+    constexpr int writers = 2;
+    constexpr std::uint64_t each = 20000;
+    std::atomic<int> broken{0};
+    double unique_rate = 0, protect_rate = 0, load_rate = 0;
+    std::uint64_t final_revision = 0;
+    {
+        service built{moveable_atomic_unique_ptr<settings>::make(0), std::make_shared<settings>(0)};
+        service svc(std::move(built));              // moved to where it runs: the pointers went with it
+        expect(!built.owned && built.shared.load() == nullptr, "the moved-from service still holds its settings");
+
+        // Writers bump the revision with update(): read, copy, replace, and again if another writer got in first
+        std::vector<std::thread> threads;
+        for (int w = 0; w < writers; ++w)
+            threads.emplace_back([&] {
+                for (std::uint64_t i = 0; i < each; ++i) {
+                    svc.owned.update([](const settings* old) { return std::make_unique<settings>(old->revision + 1); });
+                    svc.shared.store(std::make_shared<settings>(i));
+                }
+            });
+        unique_rate = read_while_written(svc, [](service& s) { return s.owned.load()->intact(); }, broken);
+        protect_rate = read_while_written(svc, [](service& s) { return s.shared.protect()->intact(); }, broken);
+        load_rate = read_while_written(svc, [](service& s) { return s.shared.load()->intact(); }, broken);
+        for (auto& t : threads)
+            t.join();
+        final_revision = svc.owned.load()->revision;
+    }
+    moveable_atomic_unique_ptr<settings>::collect();
+    std::printf("7. settings behind atomic smart pointers, 4 readers while 2 writers replace them, millions of reads a second:\n"
+                "   moveable_atomic_unique_ptr::load      %.0f\n"
+                "   moveable_atomic_shared_ptr::protect   %.0f   (no reference count touched)\n"
+                "   moveable_atomic_shared_ptr::load      %.0f   (a shared_ptr of the reader's own)\n"
+                "   update() from both writers reached revision %llu of %llu\n",
+                unique_rate, protect_rate, load_rate, (unsigned long long)final_revision,
+                (unsigned long long)(writers * each));
+    expect(broken.load() == 0, "a reader saw settings that were freed or half-written");
+    expect(final_revision == writers * each, "an update was lost");
+    expect(settings_alive.load() == 0, "settings were left behind");
+}
+
 } // namespace
 
 int main()
@@ -532,6 +642,7 @@ int main()
     handle_changes_threads();
     session_table();
     order_book();
+    atomic_settings();
     if (failures != 0) {
         std::printf("\n%d check(s) failed\n", failures);
         return 1;

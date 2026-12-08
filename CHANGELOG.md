@@ -31,6 +31,21 @@ git tag, and `make check-version` fails if those three ever disagree.
     with UBSan on Linux, GCC 13 and Clang 18.
   - `make demo-hazard` gains a session table that grows under load and one side of an order book.
 
+- **`moveable_atomic_unique_ptr<T, D>`** and **`moveable_atomic_shared_ptr<T>`** (`moveable/atomic_smart_ptr.hpp`,
+  C++17, in the single header): atomic owning pointers on hazard pointers, one pointer wide, moveable under the
+  rule of zero (a move takes the pointer and leaves the source null).
+  - **The unique pointer** has no standard equivalent. `load()` returns a `protected_ptr<T>` that keeps the object
+    alive while it lives; `store`, `emplace`, `reset`, `compare_exchange` and `update` (read, copy, replace)
+    retire the old object, which is destroyed once no reader holds it.
+  - **The shared pointer** has the interface of C++20's `std::atomic<std::shared_ptr<T>>` (without `wait` and
+    `notify`), lock-free, and adds `protect()`, which reads the object without touching its reference count.
+  - **Throughput** (`make bench-hazard`, macOS, 1 and 8 readers, millions a second): `load` on the unique pointer
+    and `protect` on the shared one 79 and 601; `moveable_atomic_shared_ptr::load` 44 and 22;
+    `std::atomic_load` of a `shared_ptr` 31 and 13.
+  - **Tests:** 11 in the main suite, one of them the standard's contract as a body that also runs against
+    `std::atomic<std::shared_ptr>` where the standard library has it.
+  - `make demo-hazard` gains settings read through both while they are replaced.
+
 ### Fixed
 
 - **`moveable_atomic<T*>` arithmetic** did not compile: `fetch_add`, `fetch_sub`, `+=` and `-=` took a `T` where
