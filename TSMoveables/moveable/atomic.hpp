@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstddef>
+#include <type_traits>
 
 namespace snicholls
 {
@@ -31,6 +32,8 @@ namespace snicholls
 
         using atomic_type = std::atomic<T>;
         using value_type = T;
+        // What fetch_add and fetch_sub take: T itself, or for a pointer the distance to move it by
+        using difference_type = std::conditional_t<std::is_pointer_v<T>, std::ptrdiff_t, T>;
 
         static constexpr bool is_always_lock_free = atomic_type::is_always_lock_free;
 
@@ -88,8 +91,8 @@ namespace snicholls
         // These members are only instantiated when called, so moveable_atomic<T>
         // remains usable for any T; calling one on an unsupported T fails to
         // compile exactly as it would on std::atomic<T> itself.
-        T fetch_add(T arg, std::memory_order order = std::memory_order_seq_cst) noexcept { return a.fetch_add(arg, order); }
-        T fetch_sub(T arg, std::memory_order order = std::memory_order_seq_cst) noexcept { return a.fetch_sub(arg, order); }
+        T fetch_add(difference_type arg, std::memory_order order = std::memory_order_seq_cst) noexcept { return a.fetch_add(arg, order); }
+        T fetch_sub(difference_type arg, std::memory_order order = std::memory_order_seq_cst) noexcept { return a.fetch_sub(arg, order); }
         T fetch_and(T arg, std::memory_order order = std::memory_order_seq_cst) noexcept { return a.fetch_and(arg, order); }
         T fetch_or(T arg, std::memory_order order = std::memory_order_seq_cst) noexcept  { return a.fetch_or(arg, order); }
         T fetch_xor(T arg, std::memory_order order = std::memory_order_seq_cst) noexcept { return a.fetch_xor(arg, order); }
@@ -99,8 +102,8 @@ namespace snicholls
         T operator--() noexcept    { return --a; }
         T operator--(int) noexcept { return a--; }
 
-        T operator+=(T arg) noexcept { return a += arg; }
-        T operator-=(T arg) noexcept { return a -= arg; }
+        T operator+=(difference_type arg) noexcept { return a += arg; }
+        T operator-=(difference_type arg) noexcept { return a -= arg; }
         T operator&=(T arg) noexcept { return a &= arg; }
         T operator|=(T arg) noexcept { return a |= arg; }
         T operator^=(T arg) noexcept { return a ^= arg; }

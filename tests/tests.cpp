@@ -166,6 +166,19 @@ void test_atomic_basics()
     d.store(2.5);
     assert(d.load() == 2.5);
 
+    // A pointer moves by a distance, as std::atomic<T*> does
+    int cells[8] = {};
+    moveable_atomic<int*> cursor{cells};
+    static_assert(std::is_same_v<moveable_atomic<int*>::difference_type, std::ptrdiff_t>);
+    static_assert(std::is_same_v<moveable_atomic<int>::difference_type, int>);
+    assert(cursor.fetch_add(3) == cells && cursor.load() == cells + 3);
+    assert(cursor.fetch_sub(1) == cells + 3 && cursor.load() == cells + 2);
+    assert((cursor += 4) == cells + 6 && (cursor -= 5) == cells + 1);
+    assert(++cursor == cells + 2 && cursor++ == cells + 2 && --cursor == cells + 2 && cursor-- == cells + 2);
+    assert(cursor.load() == cells + 1);
+    moveable_atomic<int*> moved_cursor(std::move(cursor));
+    assert(moved_cursor.load() == cells + 1);
+
     pass("atomic basics");
 }
 

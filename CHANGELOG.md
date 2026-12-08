@@ -9,6 +9,12 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`moveable_atomic<T*>` arithmetic** did not compile: `fetch_add`, `fetch_sub`, `+=` and `-=` took a `T` where
+  `std::atomic<T*>` takes a distance. They now take `difference_type`, which is `std::ptrdiff_t` for a pointer and
+  `T` otherwise, so nothing changes for the arithmetic types.
+
 ## [1.13.0] — 2026-12-09
 
 ### Added
