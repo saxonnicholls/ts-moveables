@@ -413,6 +413,38 @@ me.retire(unlinked);
 
 A node's memory is reused, not returned to the allocator: `hazard_recycle` reclaims into a per-thread free list with a shared depot behind it (`node_cache`), so a producer and a consumer on different threads trade batches of 128 nodes under one lock acquisition, not single allocations. That alone doubled the queue's throughput and tripled the stack's.
 
+### This or `std::hazard_pointer`?
+
+The two share an interface, so the choice is not about how the code reads. It is about what C++26 left out. The standard specifies one process-wide domain, a handle and a base class, and says nothing about the rest:
+
+| | `std::hazard_pointer` (C++26) | Here |
+|---|---|---|
+| **Availability** | needs C++26 and a standard library that has `<hazard_pointer>`, which few have yet: GCC 13, Clang 18 and Apple Clang, which this library is tested with, do not | C++17, on Linux, macOS, the BSDs and Windows, today |
+| **Domains** | one, global and type-erased. Custom domains were left out of C++26 | that one, and typed domains you own as values, moveable or static |
+| **When a retired object is deleted** | unspecified: on some thread, at some later time, possibly after the structure it belonged to is gone. There is no call to force it | destroying a `hazard_domain` reclaims everything retired to it; `collect()` scans now; a thread's exit hands its nodes on |
+| **What a deleter may touch** | only things that live for the whole process, because of the row above | anything the structure owns: its allocator, its counters, its pool |
+| **Where reclamation runs** | the implementation's choice, on whichever thread happens to retire | a contract you choose: the retiring thread, every `N` retires, or a dedicated thread |
+| **What `protect` costs** | the implementation's choice, and not reported | a plain store where the operating system allows it, `seq_cst` elsewhere, and `hazard_asymmetric()` says which |
+| **Getting a slot** | `make_hazard_pointer()` every time; its cost is unspecified | the same, or `local().protect(i, src)`: the thread's own slot by index, with nothing to acquire |
+| **Retirement cost** | one domain shared by every type and every structure, so a scan for one structure has to consider every other's hazard pointers | a domain per structure or per node type: a scan looks only at its own slots and its own nodes |
+| **Node memory** | `delete`, or the deleter you pass on every `retire` | `Reclaim` is a template argument; `hazard_recycle` reuses nodes across threads in batches |
+| **How much can wait** | unspecified | bounded, and the bound is the reclamation policy's to set |
+
+**Use this library when:**
+
+- you are writing a lock-free structure, not just protecting one object. It needs slots by index, a domain of its own, and node reuse; the standard has none of the three.
+- the structure's memory must be gone when the structure is: a test that counts live nodes, a plugin that unloads, a deleter that touches the structure's own state.
+- a reader's cost has to be known and as low as the platform allows, or a worker thread must never pay for a scan.
+- the toolchain is older than C++26, or its standard library has no `<hazard_pointer>` yet.
+
+**Use the standard library's when:**
+
+- it is available on every toolchain you build with, and you protect a few long-lived objects (a configuration, a routing table) whose deleters touch nothing that can go away.
+- the code must share a domain with other code written to `std::`: an object derived from `std::hazard_pointer_obj_base` can only be retired to the standard's domain.
+- you can take no dependency at all.
+
+Because the interface is the same member for member, starting with one and moving to the other is a change of namespace. The standard-conformance test in this repository is one body written to compile against either, for that reason.
+
 ### `treiber_stack` and `michael_scott_queue`
 
 Two unbounded lock-free structures built on the above, and the model for writing your own:
@@ -1039,7 +1071,7 @@ The library exports the interface target `snicholls::ts_moveables`, which carrie
 include(FetchContent)
 FetchContent_Declare(ts_moveables
     GIT_REPOSITORY https://github.com/saxonnicholls/ts-moveables.git
-    GIT_TAG v1.12.2)
+    GIT_TAG v1.13.0)
 FetchContent_MakeAvailable(ts_moveables)
 
 target_link_libraries(my_app PRIVATE snicholls::ts_moveables)

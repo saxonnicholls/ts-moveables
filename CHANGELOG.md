@@ -9,6 +9,8 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.13.0] — 2026-12-09
+
 ### Added
 
 - **`os_random_source`** (`TSMoveables/random/os_random_source.hpp`, C++17, in the single header): the kernel's
