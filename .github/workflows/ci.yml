@@ -139,6 +139,11 @@ jobs:
       - name: Whole-file reads and atomic replacement (tests, ASan)
         run: make test-fs asan-fs CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
+      # The kernel's random bytes as core's random_source (its tests run in the main suite, MSVC's included); the
+      # demo draws a key and core's UUID v4s from it and checks them
+      - name: OS random source demo
+        run: make demo-random CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
+
       - name: Process lifecycle - signals, config, environment, health, boot gate (tests, ASan)
         run: make test-process asan-process CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 

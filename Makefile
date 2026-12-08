@@ -456,6 +456,22 @@ asan-mmap: build/tests_mmap_asan
 bench-mmap: build/mmap_bench
 	./build/mmap_bench
 
+# os_random_source (TSMoveables/random/os_random_source.hpp): the kernel's secure random bytes as snicholls-core's
+# random_source. Its tests are in the main suite; the demo draws a key and core's UUID v4s from it; the benchmark
+# compares it with OpenSSL's RAND_bytes and, where libc has it, arc4random_buf.
+build/random_demo: demos/random_demo.cpp TSMoveables/random/os_random_source.hpp | build
+	$(CXX) $(CORE_INC) -ITSMoveables -std=c++20 -Wall -Wextra -pedantic -O2 $(EXTRA_FLAGS) demos/random_demo.cpp -o $@
+
+demo-random: build/random_demo
+	./build/random_demo
+
+build/random_bench: benchmarks/random_bench.cpp TSMoveables/random/os_random_source.hpp | build
+	$(CXX) $(CORE_INC) -ITSMoveables -std=c++17 -Wall -Wextra -pedantic -O3 -DNDEBUG $(EXTRA_FLAGS) \
+	    -I$(OPENSSL_PREFIX)/include benchmarks/random_bench.cpp -o $@ -L$(OPENSSL_PREFIX)/lib -lcrypto
+
+bench-random: build/random_bench
+	./build/random_bench
+
 # Byte-level BPE (demos/tokenizer): C++20, like the remote demo. Needs a data
 # directory from scripts/tokenizer/prepare.py (Python, with tiktoken and
 # rustbpe), so it is not in the self-verifying set CI runs:
@@ -588,4 +604,4 @@ check: check-msvc check-tests check-version
 clean:
 	rm -rf build
 
-.PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean
+.PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean

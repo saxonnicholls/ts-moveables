@@ -7,6 +7,21 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The version is written in `TSMoveables/version.hpp`, `CMakeLists.txt` and the
 git tag, and `make check-version` fails if those three ever disagree.
 
+## [Unreleased]
+
+### Added
+
+- **`os_random_source`** (`TSMoveables/random/os_random_source.hpp`, C++17, in the single header): the kernel's
+  secure random bytes, as snicholls-core's `random_source` (`std::errc fill(std::byte*, std::size_t) noexcept`).
+  It uses `getrandom` on Linux, `getentropy` in 256-byte pieces on macOS and the BSDs, and `BCryptGenRandom` on
+  Windows. Nothing is buffered, so it is fork-safe and shared freely across threads. It fails closed, with no
+  fallback.
+  - Graded by core's conformance kit in every form (itself, `random_source_adapter`, `any_random_source`).
+  - Further tests: the edge cases, 4 MiB checked for uniform byte counts, 16 threads on one source, and a forked
+    child whose bytes differ from its parent's. They are in the main suite, so MSVC's job covers the Windows path.
+  - `make demo-random` draws a key and core's UUID v4s from it. `make bench-random` compares it with OpenSSL's
+    `RAND_bytes` and `arc4random_buf`.
+
 ## [1.12.2] — 2026-12-01
 
 ### Changed

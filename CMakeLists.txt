@@ -87,6 +87,7 @@ if(TS_MOVEABLES_BUILD_TESTS)
         tests/tests_logging.cpp
         tests/tests_http2.cpp
         tests/tests_global.cpp
+        tests/tests_random.cpp
         tests/concepts/transport_delegate_test.cpp
         tests/interfaces/transport_delegate_test.cpp)
     target_link_libraries(ts_moveables_tests PRIVATE snicholls::ts_moveables)

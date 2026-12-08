@@ -522,6 +522,33 @@ out->commit();                                           // sync, rename, sync t
 
 `make test-fs` runs the tests.
 
+## Secure random bytes (`random/os_random_source.hpp`)
+
+The kernel's cryptographically secure random bytes, as snicholls-core's `random_source` (C++17, every platform):
+
+```cpp
+snicholls::os_random_source rng;
+std::array<std::byte, 32> key;
+if (const std::errc e = rng.fill(key.data(), key.size()); snicholls::random_failed(e))
+    return e;                                     // the buffer must not be used
+```
+
+- **The kernel is the generator:** `getrandom` on Linux, `getentropy` on macOS and the BSDs, and `BCryptGenRandom`
+  on Windows. Nothing is buffered in the process, so a forked child never repeats its parent's bytes, and one
+  source can be shared across any number of threads.
+- **It fails closed.** When the kernel cannot answer, `fill` returns an error. There is no fallback to a weaker
+  generator, to an unseeded pool or to the clock.
+- **It meets core's contract** (`fill(std::byte*, std::size_t) noexcept -> std::errc`). Anything written
+  against that contract takes it: core's UUID generator, key generation, a `random_source_adapter` for code that
+  holds a `random_source_interface`. Core's conformance kit grades it in all three forms.
+
+`make demo-random` draws a key and UUID v4s through core's generator. `make bench-random` compares it with
+OpenSSL's `RAND_bytes` and libc's `arc4random_buf`. On macOS x86-64 (Release, 2026-12-06, a loaded machine) it
+takes about 1.8 µs for 16 or 32 bytes, against 0.5 µs (OpenSSL) and 0.26 µs (`arc4random_buf`). For 64 KiB it
+takes 0.48 ms, against 17 µs (OpenSSL), because `getentropy` allows 256 bytes per call. That is the cost of a
+system call per fill, the price of having no buffer. Keys and identifiers, the sizes it exists for, are a few
+microseconds.
+
 ## Process-wide initialisers (`global<T>`)
 
 An SDK's `InitAPI`, `curl_global_init`, OpenSSL, a connection pool: things that must start once per process, from

@@ -47,6 +47,7 @@
 #include "interfaces/transport_delegate_conformance.hpp"// IWYU pragma: export (the kit every transport runs through)
 #include "concurrent/synchronized.hpp"                 // IWYU pragma: export
 #include "concurrent/synchronized_heterogeneous.hpp"   // IWYU pragma: export
+#include "random/os_random_source.hpp"              // IWYU pragma: export (the OS's secure random bytes, core's random_source)
 #include "process/global.hpp"                     // IWYU pragma: export
 
 #endif /* ts_moveables_hpp */
