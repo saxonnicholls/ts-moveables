@@ -22,14 +22,27 @@ git tag, and `make check-version` fails if those three ever disagree.
     fewer than the paper's layout; a bucket another thread is still setting up is entered from the one it split
     off, so nobody waits; `insert_or_assign` replaces a value in one compare-and-swap, so a reader never finds the
     key absent.
-  - **Throughput** (`make bench-hazard`, 100,000 keys, 90% lookups, macOS): 6.4 million operations a second on one
-    thread and 90.6 million on eight. `boost::concurrent_flat_map` is faster on one and two threads (14.8 and 22.0
-    million) and slower at eight (57.5 million); a `std::unordered_map` under a mutex manages 1.5 million at eight.
+  - **Throughput** (`make bench-hazard`, 100,000 keys, 90% lookups, macOS): 11.4 million operations a second on one
+    thread and 156.5 million on eight. `boost::concurrent_flat_map` is faster on one thread (30.1 million) and
+    slower at eight (85.4 million); a `std::unordered_map` under a mutex manages 3.2 million at eight.
   - **Tests:** 23 more in the main suite. Per-key accounting under six threads; keys that must never be missed
     while neighbours churn, while the table doubles, and while their value is replaced; colliding hashes;
     linearizability of 400 recorded histories each against a sequential map. Clean under ThreadSanitizer and ASan
     with UBSan on Linux, GCC 13 and Clang 18.
   - `make demo-hazard` gains a session table that grows under load and one side of an order book.
+
+- **`lock_free_skip_list<Key, T, Compare>`** (`concurrent/lock_free_skip_list.hpp`, C++17, in the single header): a
+  lock-free ordered map on hazard pointers, moveable under the rule of zero. The hash map's interface in
+  O(log n), plus `visit_first`, `visit_at_least`, and `for_each` and `for_each_from` in key order.
+  - **Three hazard slots per thread whatever the height:** a search holds two nodes at a time, and an insert links
+    its tower one level at a time.
+  - **A removed node is freed by exactly one thread, once it is out of every level:** the node records whether its
+    inserter or its remover finishes last, and that one sweeps and retires it.
+  - **Throughput** (same benchmark, 90% lookups): 2.5 million operations a second on one thread and 19.0 million
+    on eight; a `std::map` under a mutex 3.3 million and 0.5 million.
+  - **Tests:** 12 in the main suite, among them six threads inserting, erasing and replacing the same eight keys,
+    and linearizability of 400 recorded histories.
+  - `make demo-hazard` gains a timer queue.
 
 - **`moveable_atomic_unique_ptr<T, D>`** and **`moveable_atomic_shared_ptr<T>`** (`moveable/atomic_smart_ptr.hpp`,
   C++17, in the single header): atomic owning pointers on hazard pointers, one pointer wide, moveable under the

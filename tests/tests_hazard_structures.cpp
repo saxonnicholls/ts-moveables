@@ -4,8 +4,8 @@
 //
 //  Copyright 2010-2026 Saxon Herschel Nicholls
 //
-//  Thread Safe Moveables - the ordered list and the hash map built on hazard pointers
-//  (concurrent/harris_michael_list.hpp, concurrent/lock_free_hash_map.hpp).
+//  Thread Safe Moveables - the ordered list, the hash map and the skip list built on hazard pointers
+//  (concurrent/harris_michael_list.hpp, concurrent/lock_free_hash_map.hpp, concurrent/lock_free_skip_list.hpp).
 //
 //  Each: what a set or a map promises on one thread; element lifetime; moves under the rule of zero; under
 //  contention, every key's successful inserts and erases add up to what is left; a key that is never removed is
@@ -27,6 +27,7 @@
 
 #include "../TSMoveables/concurrent/harris_michael_list.hpp"
 #include "../TSMoveables/concurrent/lock_free_hash_map.hpp"
+#include "../TSMoveables/concurrent/lock_free_skip_list.hpp"
 #include "support/linearizability.hpp"
 
 using namespace snicholls;
@@ -71,12 +72,17 @@ using list_owned = harris_michael_list<tracked, by_value>;
 using list_static = harris_michael_list<tracked, by_value, hazard_static<>>;
 using map_owned = lock_free_hash_map<int, tracked>;
 using map_static = lock_free_hash_map<int, tracked, std::hash<int>, std::equal_to<int>, hazard_static<>>;
+using skip_owned = lock_free_skip_list<int, tracked>;
+using skip_static = lock_free_skip_list<int, tracked, std::less<int>, hazard_static<>>;
 
 // The promises about moves and copies, as the compiler sees them
 static_assert(std::is_move_constructible_v<list_owned> && std::is_move_assignable_v<list_owned> &&
               !std::is_copy_constructible_v<list_owned> && !std::is_copy_assignable_v<list_owned>);
 static_assert(std::is_move_constructible_v<map_owned> && std::is_move_assignable_v<map_owned> &&
               !std::is_copy_constructible_v<map_owned> && !std::is_copy_assignable_v<map_owned>);
+
+static_assert(std::is_move_constructible_v<skip_owned> && std::is_move_assignable_v<skip_owned> &&
+              !std::is_copy_constructible_v<skip_owned> && !std::is_copy_assignable_v<skip_owned>);
 
 void test_bit_helpers()
 {
@@ -541,6 +547,269 @@ void test_map_with_reclaimer()
     pass("lock_free_hash_map: with hand_over_batches and a reclaimer thread, nothing is left behind");
 }
 
+// ---- the skip list -------------------------------------------------------------------------------------------
+
+void test_tower_heights()
+{
+    // A quarter as many at each level: of 400,000, about 300,000 of height 1 and 75,000 of height 2
+    static constexpr unsigned most = skip_owned::max_height;
+    int count[most + 1] = {};
+    for (int i = 0; i < 400000; ++i) {
+        const unsigned h = hazard_detail::random_tower_height(most);
+        assert(h >= 1 && h <= most);
+        ++count[h];
+    }
+    assert(count[1] > 290000 && count[1] < 310000);
+    assert(count[2] > 70000 && count[2] < 80000);
+    assert(count[3] > 16000 && count[3] < 21500);
+    assert(hazard_detail::random_tower_height(1) == 1);
+    pass("lock_free_skip_list: tower heights are geometric, a quarter as many at each level");
+}
+
+void test_skip_order()
+{
+    {
+        skip_owned m;
+        static constexpr int n = 20000;
+        // Inserted in a scattered order: 7919 is prime to 20000, so every key appears once
+        for (int i = 0; i < n; ++i)
+            assert(m.emplace((i * 7919) % n * 3, i));
+        assert(m.size() == std::size_t(n));
+
+        int expect = 0;
+        m.for_each([&](const int& k, const tracked& t) {
+            assert(k == expect && t.sound());
+            expect += 3;
+        });
+        assert(expect == n * 3);
+
+        int first = -1;
+        assert(m.visit_first([&](const int& k, const tracked&) { first = k; }) && first == 0);
+
+        // The first key not less than the one asked for: itself, the next one up, or none
+        int got = -1;
+        assert(m.visit_at_least(300, [&](const int& k, const tracked&) { got = k; }) && got == 300);
+        assert(m.visit_at_least(301, [&](const int& k, const tracked&) { got = k; }) && got == 303);
+        assert(m.visit_at_least(-50, [&](const int& k, const tracked&) { got = k; }) && got == 0);
+        assert(!m.visit_at_least(n * 3, [&](const int& k, const tracked&) { got = k; }) && got == 0);
+
+        // A range: from a key, until f says stop
+        std::vector<int> range;
+        m.for_each_from(1000, [&](const int& k, const tracked&) {
+            if (k > 1015)
+                return false;
+            range.push_back(k);
+            return true;
+        });
+        assert((range == std::vector<int>{1002, 1005, 1008, 1011, 1014}));
+
+        for (int k = 0; k < n * 3; k += 6)
+            assert(m.erase(k));
+        expect = 3;
+        m.for_each([&](const int& k, const tracked&) {
+            assert(k == expect);
+            expect += 6;
+        });
+        assert(expect == n * 3 + 3 && m.size() == std::size_t(n / 2));
+        assert(m.visit_first([&](const int& k, const tracked&) { first = k; }) && first == 3);
+        assert(m.visit_at_least(6, [&](const int& k, const tracked&) { got = k; }) && got == 9);
+
+        skip_owned none;
+        assert(!none.visit_first([&](const int&, const tracked&) {}) &&
+               !none.visit_at_least(0, [&](const int&, const tracked&) {}));
+    }
+    assert(tracked::alive.load() == 0);
+    pass("lock_free_skip_list: 20,000 scattered keys come back in order; first, at-least and range queries");
+}
+
+void test_skip_descending_and_strings()
+{
+    lock_free_skip_list<int, int, std::greater<int>> high_first;
+    for (int k : {5, 1, 9, 3, 7})
+        assert(high_first.emplace(k, k * 10));
+    std::vector<int> order;
+    high_first.for_each([&](const int& k, const int& v) {
+        assert(v == k * 10);
+        order.push_back(k);
+    });
+    assert((order == std::vector<int>{9, 7, 5, 3, 1}));
+
+    lock_free_skip_list<std::string, std::string> names;
+    assert(names.emplace("mike", "m") && names.emplace("alpha", "a") && names.emplace("zulu", "z"));
+    assert(!names.insert_or_assign("alpha", std::string("A")) && names.find("alpha").value() == "A");
+    std::string joined;
+    names.for_each([&](const std::string& k, const std::string& v) { joined += k + "=" + v + " "; });
+    assert(joined == "alpha=A mike=m zulu=z ");
+    pass("lock_free_skip_list: a Compare of one's own; string keys and values");
+}
+
+// Even keys stay; odd keys are inserted and erased around them. A walk must see every even key, once, in order,
+// and a lookup of an even key must never miss, whatever the index is doing above it.
+void test_skip_walk_under_churn()
+{
+    {
+        skip_owned m;
+        static constexpr int keys = 2000;
+        for (int k = 0; k < keys; k += 2)
+            assert(m.emplace(k, k));
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> churn;
+        for (int t = 0; t < 3; ++t)
+            churn.emplace_back([&, t] {
+                std::uint32_t x = std::uint32_t(t + 1);
+                while (!stop.load()) {
+                    x = x * 1664525u + 1013904223u;
+                    const int k = int((x >> 8) % (keys / 2)) * 2 + 1;
+                    if ((x >> 30) & 1u)
+                        m.emplace(k, k);
+                    else
+                        m.erase(k);
+                }
+            });
+        std::uint32_t x = 99;
+        for (int walk = 0; walk < 300; ++walk) {
+            int expect = 0, previous = -1;
+            m.for_each([&](const int& k, const tracked& t) {
+                assert(t.sound() && t.v == k && k > previous);
+                previous = k;
+                if (k % 2 == 0) {
+                    assert(k == expect);
+                    expect += 2;
+                }
+            });
+            assert(expect == keys);
+            for (int i = 0; i < 2000; ++i) {
+                x = x * 1664525u + 1013904223u;
+                const int k = int((x >> 8) % (keys / 2)) * 2;
+                assert(m.contains(k));
+                int got = -1;
+                assert(m.visit_at_least(k - 1, [&](const int& found, const tracked&) { got = found; }));
+                assert(got == k - 1 || got == k);
+            }
+        }
+        stop.store(true);
+        for (auto& t : churn)
+            t.join();
+    }
+    assert(tracked::alive.load() == 0);
+    pass("lock_free_skip_list: lasting keys are never missed, by a lookup or a walk, while their neighbours churn");
+}
+
+// Keys that are replaced over and over are never absent and never torn
+void test_skip_replace_under_readers()
+{
+    {
+        skip_owned m;
+        static constexpr int keys = 64;
+        for (int k = 0; k < keys; ++k)
+            assert(m.emplace(k, k));
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> ts;
+        for (int w = 0; w < 2; ++w)
+            ts.emplace_back([&, w] {
+                std::uint32_t x = std::uint32_t(w + 3);
+                for (int i = 0; i < 60000; ++i) {
+                    x = x * 1664525u + 1013904223u;
+                    const int k = int((x >> 8) % keys);
+                    assert(!m.insert_or_assign(k, tracked(k + keys * int((x >> 16) % 1000))));
+                }
+            });
+        for (int r = 0; r < 3; ++r)
+            ts.emplace_back([&, r] {
+                std::uint32_t x = std::uint32_t(r + 17);
+                while (!stop.load()) {
+                    x = x * 1664525u + 1013904223u;
+                    const int k = int((x >> 8) % keys);
+                    bool right = false;
+                    assert(m.visit(k, [&](const tracked& t) { right = t.sound() && t.v % keys == k; }));
+                    assert(right);
+                }
+            });
+        ts[0].join();
+        ts[1].join();
+        stop.store(true);
+        for (std::size_t r = 2; r < ts.size(); ++r)
+            ts[r].join();
+        assert(m.size() == std::size_t(keys));
+        int expect = 0;
+        m.for_each([&](const int& k, const tracked& t) {
+            assert(k == expect && t.v % keys == k);
+            ++expect;
+        });
+        assert(expect == keys);
+    }
+    assert(tracked::alive.load() == 0);
+    pass("lock_free_skip_list: a key whose value is replaced 120,000 times is never absent and never torn");
+}
+
+// Inserters, erasers and replacers on the same few keys: the inserter of a node and its remover meet while the
+// tower is still going up, which is the handover the node's state decides
+void test_skip_insert_meets_erase()
+{
+    {
+        skip_owned m;
+        static constexpr int keys = 8;
+        std::atomic<bool> go{false};
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 6; ++t)
+            ts.emplace_back([&, t] {
+                std::uint32_t x = std::uint32_t(t * 131 + 7);
+                spin_until([&] { return go.load(); });
+                for (int i = 0; i < 80000; ++i) {
+                    x = x * 1664525u + 1013904223u;
+                    const int k = int((x >> 8) % keys);
+                    switch (t % 3) {
+                    case 0:
+                        m.emplace(k, k);
+                        break;
+                    case 1:
+                        m.erase(k);
+                        break;
+                    default:
+                        m.insert_or_assign(k, tracked(k));
+                        break;
+                    }
+                }
+            });
+        go.store(true);
+        for (auto& t : ts)
+            t.join();
+        std::size_t left = 0;
+        int previous = -1;
+        m.for_each([&](const int& k, const tracked& t) {
+            assert(k > previous && t.v == k && t.sound());
+            previous = k;
+            ++left;
+        });
+        assert(left == m.size() && left <= std::size_t(keys));
+    }
+    assert(tracked::alive.load() == 0);
+    pass("lock_free_skip_list: inserts, erases and replacements of the same 8 keys from 6 threads leave nothing behind");
+}
+
+void test_skip_with_reclaimer()
+{
+    {
+        using quiet = lock_free_skip_list<int, tracked, std::less<int>, hazard_owned<hand_over_batches<>>>;
+        quiet m;
+        hazard_reclaimer reclaimer(m.domain());
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 4; ++t)
+            ts.emplace_back([&, t] {
+                for (int i = 0; i < 20000; ++i) {
+                    const int k = t * 100000 + (i % 500);
+                    m.insert_or_assign(k, tracked(i));
+                    if (i % 3 == 0)
+                        m.erase(k);
+                }
+            });
+        for (auto& t : ts)
+            t.join();
+    }
+    assert(tracked::alive.load() == 0);
+    pass("lock_free_skip_list: with hand_over_batches and a reclaimer thread, nothing is left behind");
+}
+
 // ---- linearizability -----------------------------------------------------------------------------------------
 
 struct list_calls {
@@ -558,6 +827,21 @@ struct list_calls {
 template <typename Hash>
 struct map_calls {
     using structure = lock_free_hash_map<int, int, Hash>;
+    static constexpr bool assigns = true;
+    static bool insert(structure& s, int k, int v) { return s.insert(k, v); }
+    static bool assign(structure& s, int k, int v) { return s.insert_or_assign(k, v); }
+    static bool erase(structure& s, int k) { return s.erase(k); }
+    static bool find(structure& s, int k, int& v)
+    {
+        const auto found = s.find(k);
+        if (found)
+            v = *found;
+        return found.has_value();
+    }
+};
+
+struct skip_calls {
+    using structure = lock_free_skip_list<int, int>;
     static constexpr bool assigns = true;
     static bool insert(structure& s, int k, int v) { return s.insert(k, v); }
     static bool assign(structure& s, int k, int v) { return s.insert_or_assign(k, v); }
@@ -699,4 +983,17 @@ void run_hazard_structures_tests()
         "lock_free_hash_map: 400 recorded histories of 3 threads are linearizable");
     linearizable_histories<map_calls<one_hash>>(
         "lock_free_hash_map: 400 histories are linearizable when every key has the same hash");
+
+    test_tower_heights();
+    map_basics<skip_owned>("lock_free_skip_list: insert, replace, erase, find, visit, size, element lifetime, moves");
+    map_basics<skip_static>("lock_free_skip_list: the same on the static domain");
+    test_skip_order();
+    test_skip_descending_and_strings();
+    map_accounting<skip_owned>("lock_free_skip_list: 6 threads, every key's inserts and erases add up to what is left");
+    map_accounting<skip_static>("lock_free_skip_list: the same accounting on the static domain");
+    test_skip_walk_under_churn();
+    test_skip_replace_under_readers();
+    test_skip_insert_meets_erase();
+    test_skip_with_reclaimer();
+    linearizable_histories<skip_calls>("lock_free_skip_list: 400 recorded histories of 3 threads are linearizable");
 }

@@ -4,7 +4,7 @@
 //
 //  Copyright 2010-2026 Saxon Herschel Nicholls
 //
-//  Thread Safe Moveables - hazard pointers at work, seven ways, each with its throughput:
+//  Thread Safe Moveables - hazard pointers at work, eight ways, each with its throughput:
 //
 //    1. A routing table that is replaced while it is being read (the C++26 interface: hazard_pointer_obj_base,
 //       make_hazard_pointer). Readers never block and never see a table that has been freed.
@@ -21,6 +21,8 @@
 //    7. Settings behind the atomic smart pointers: a moveable_atomic_unique_ptr read by four threads while two
 //       others change it with update(), and the same through a moveable_atomic_shared_ptr with load() and with
 //       protect(). The service that holds them is a plain struct, moved after it is built.
+//    8. A timer queue (lock_free_skip_list): four threads schedule timers and cancel some of them while one thread
+//       takes whichever is due next. Deadlines come out in order and every timer is fired or cancelled, once.
 //
 //  Prints what it does, and exits non-zero if a reader sees a broken table, a job is lost or repeated, a checksum
 //  is wrong, a session or a price level that should be there is missed, or anything retired is not reclaimed.
@@ -41,6 +43,7 @@
 #include "concurrent/harris_michael_list.hpp"
 #include "concurrent/hazard_pointer.hpp"
 #include "concurrent/lock_free_hash_map.hpp"
+#include "concurrent/lock_free_skip_list.hpp"
 #include "concurrent/michael_scott_queue.hpp"
 #include "concurrent/treiber_stack.hpp"
 #include "moveable/atomic_smart_ptr.hpp"
@@ -629,6 +632,72 @@ void atomic_settings()
     expect(settings_alive.load() == 0, "settings were left behind");
 }
 
+// ---- 8. a timer queue ------------------------------------------------------------------------------------------
+
+void timer_queue()
+{
+    constexpr int schedulers = 4;
+    constexpr std::uint64_t each = 50000;
+    // Keyed by deadline, with the scheduler in the low bits so no two timers share a key
+    lock_free_skip_list<std::uint64_t, std::uint64_t> timers;
+    std::atomic<std::uint64_t> scheduled{0}, cancelled{0}, fired{0}, out_of_order{0};
+    std::atomic<int> running{schedulers};
+
+    // The firing thread: take the earliest timer, again and again. Nothing earlier can arrive once a scheduler
+    // has moved past a deadline, so what it takes from one scheduler must come in that scheduler's order.
+    std::thread firing([&] {
+        std::uint64_t last_from[schedulers] = {};
+        std::uint64_t n = 0, bad = 0;
+        for (;;) {
+            std::uint64_t key = 0;
+            if (!timers.visit_first([&](const std::uint64_t& k, const std::uint64_t&) { key = k; })) {
+                if (running.load() == 0 && timers.empty())
+                    break;
+                std::this_thread::yield();
+                continue;
+            }
+            if (!timers.erase(key))
+                continue;                           // its scheduler cancelled it first
+            const std::uint64_t who = key % schedulers;
+            if (key <= last_from[who])
+                ++bad;
+            last_from[who] = key;
+            ++n;
+        }
+        fired.store(n);
+        out_of_order.store(bad);
+    });
+    const auto t0 = clock_type::now();
+    std::vector<std::thread> threads;
+    for (int s = 0; s < schedulers; ++s)
+        threads.emplace_back([&, s] {
+            std::uint64_t made = 0, undone = 0;
+            for (std::uint64_t i = 1; i <= each; ++i) {
+                const std::uint64_t key = i * schedulers + std::uint64_t(s);       // later and later deadlines
+                if (timers.emplace(key, i))
+                    ++made;
+                if (i % 4 == 0 && timers.erase(key))
+                    ++undone;                       // cancelled before it fired
+            }
+            scheduled.fetch_add(made);
+            cancelled.fetch_add(undone);
+            --running;
+        });
+    for (auto& t : threads)
+        t.join();
+    firing.join();
+    const double elapsed = seconds_since(t0);
+    std::printf("8. a timer queue: %d threads scheduled %llu timers and cancelled %llu at %.2f million operations a second\n"
+                "   while one thread fired the other %llu, each scheduler's in deadline order\n",
+                schedulers, (unsigned long long)scheduled.load(), (unsigned long long)cancelled.load(),
+                double(scheduled.load() + cancelled.load() + fired.load()) / elapsed / 1e6,
+                (unsigned long long)fired.load());
+    expect(scheduled.load() == schedulers * each, "a timer could not be scheduled");
+    expect(fired.load() + cancelled.load() == scheduled.load(), "a timer was neither fired nor cancelled, or was both");
+    expect(out_of_order.load() == 0, "timers fired out of deadline order");
+    expect(timers.empty(), "timers were left in the queue");
+}
+
 } // namespace
 
 int main()
@@ -643,6 +712,7 @@ int main()
     session_table();
     order_book();
     atomic_settings();
+    timer_queue();
     if (failures != 0) {
         std::printf("\n%d check(s) failed\n", failures);
         return 1;

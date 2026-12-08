@@ -15,7 +15,8 @@
 //       UnboundedQueue, and a mutex around std::deque. Millions of elements per second through the queue.
 //    3. The stack. treiber_stack against boost::lockfree::stack and a mutex around std::vector.
 //    4. The map. lock_free_hash_map against boost::concurrent_flat_map and std::unordered_map under a mutex and
-//       under a shared_mutex: 100,000 keys, lookups mixed with inserts and erases, 1 to 8 threads.
+//       under a shared_mutex: 100,000 keys, lookups mixed with inserts and erases, 1 to 8 threads. Then the
+//       ordered maps: lock_free_skip_list against std::map under the same two locks.
 //
 //      make bench-hazard                   (Boost is used when its headers are found)
 //      make bench-hazard HAZARD_FOLLY=1    (adds Folly; needs libfolly)
@@ -30,6 +31,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -39,6 +41,7 @@
 
 #include "concurrent/hazard_pointer.hpp"
 #include "concurrent/lock_free_hash_map.hpp"
+#include "concurrent/lock_free_skip_list.hpp"
 #include "concurrent/michael_scott_queue.hpp"
 #include "concurrent/mpmc_queue.hpp"
 #include "concurrent/treiber_stack.hpp"
@@ -523,10 +526,16 @@ struct our_map_sized {
     void insert(std::uint64_t k, std::uint64_t v) { m.emplace(k, v); }
     void erase(std::uint64_t k) { m.erase(k); }
 };
-template <typename Mutex, typename ReadLock>
+struct our_skip_list {
+    lock_free_skip_list<std::uint64_t, std::uint64_t> m;
+    bool find(std::uint64_t k, std::uint64_t& v) { return m.visit(k, [&](const std::uint64_t& found) { v = found; }); }
+    void insert(std::uint64_t k, std::uint64_t v) { m.emplace(k, v); }
+    void erase(std::uint64_t k) { m.erase(k); }
+};
+template <typename Mutex, typename ReadLock, typename Map = std::unordered_map<std::uint64_t, std::uint64_t>>
 struct locked_map {
     Mutex mutex;
-    std::unordered_map<std::uint64_t, std::uint64_t> m;
+    Map m;
     bool find(std::uint64_t k, std::uint64_t& v)
     {
         ReadLock lock(mutex);
@@ -549,6 +558,9 @@ struct locked_map {
 };
 using mutex_map = locked_map<std::mutex, std::lock_guard<std::mutex>>;
 using shared_mutex_map = locked_map<std::shared_mutex, std::shared_lock<std::shared_mutex>>;
+using ordered = std::map<std::uint64_t, std::uint64_t>;
+using mutex_ordered_map = locked_map<std::mutex, std::lock_guard<std::mutex>, ordered>;
+using shared_mutex_ordered_map = locked_map<std::shared_mutex, std::shared_lock<std::shared_mutex>, ordered>;
 #if defined(TS_BENCH_BOOST_MAP)
 struct boost_map {
     boost::concurrent_flat_map<std::uint64_t, std::uint64_t> m;
@@ -583,6 +595,9 @@ void map_table(unsigned read_percent)
 #endif
     map_row<shared_mutex_map>("`std::shared_mutex` + `std::unordered_map`", read_percent);
     map_row<mutex_map>("`std::mutex` + `std::unordered_map`", read_percent);
+    map_row<our_skip_list>("`lock_free_skip_list` (ordered)", read_percent);
+    map_row<shared_mutex_ordered_map>("`std::shared_mutex` + `std::map` (ordered)", read_percent);
+    map_row<mutex_ordered_map>("`std::mutex` + `std::map` (ordered)", read_percent);
 }
 
 } // namespace

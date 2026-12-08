@@ -9,7 +9,7 @@ We often need to move, so called "immovable" objects in C++ such as atomics, mut
 - **[`synchronized<T>`](#synchronizedt)** — a value bonded to its mutex, reachable only under the lock, plus ready-made thread-safe heterogeneous containers (variant / tuple / any / type map / bag)
 - **[`circular_buffer`](#circular_buffer)** — a wait-free SPSC ring with two honest cache-line-separated atomics; ~2 ns/op batched
 - **[`disruptor`](#disruptor)** — the LMAX pattern: pre-allocated events, consumer dependency graphs, batch consumption, single **and** multi-producer; ~1 ns/event batched
-- **[hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp)** — safe memory reclamation for lock-free structures: the C++26 `<hazard_pointer>` interface member for member, plus domains that are moveable values, handles that cross threads, a reader path that is a plain store where the operating system allows it, and a choice of where reclamation runs. On them, an unbounded lock-free stack and queue, an ordered list, a hash map that grows without moving anything, and atomic `unique_ptr` and `shared_ptr` whose readers take no lock and no reference
+- **[hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp)** — safe memory reclamation for lock-free structures: the C++26 `<hazard_pointer>` interface member for member, plus domains that are moveable values, handles that cross threads, a reader path that is a plain store where the operating system allows it, and a choice of where reclamation runs. On them, an unbounded lock-free stack and queue, an ordered list, a hash map that grows without moving anything, an ordered map (a skip list), and atomic `unique_ptr` and `shared_ptr` whose readers take no lock and no reference
 - **[`intern_pool`](#intern_pool)** — content-addressed interning: identical values collapse to one shared, immutable instance (equal data ⇒ one pointer), self-cleaning via weak references, collision-safe by exact compare
 - **[`moveable_signal`](#moveable_signal)** — thread-safe signal/slot whose connections survive moves, with no lock held while slots run
 - **[`event_loop`](#event_loop)** — a clean, typed POSIX reactor (epoll / kqueue) whose dispatch is signals: handler lifetimes safe by construction, moveable watches and timers, replayable by design
@@ -152,6 +152,7 @@ Moved-from objects are always left valid and usable.
 | `concurrent/michael_scott_queue.hpp` | `michael_scott_queue<T>` (unbounded, lock-free FIFO) | `boost::lockfree::queue` / `folly::UMPMCQueue` | — | quiescent, contents transfer |
 | `concurrent/harris_michael_list.hpp` | `harris_michael_list<T, Compare>` (lock-free ordered set) | `cds::container::MichaelList` | — | quiescent, contents transfer |
 | `concurrent/lock_free_hash_map.hpp` | `lock_free_hash_map<Key, T, Hash, KeyEqual>` (lock-free, grows in place) | `boost::concurrent_flat_map` / `folly::ConcurrentHashMap` / `cds::container::SplitListMap` | — | quiescent, contents transfer |
+| `concurrent/lock_free_skip_list.hpp` | `lock_free_skip_list<Key, T, Compare>` (lock-free ordered map) | `folly::ConcurrentSkipList` / `cds::container::SkipListMap` / Java's `ConcurrentSkipListMap` | — | quiescent, contents transfer |
 | `concurrent/work_stealing_deque.hpp` | `work_stealing_deque<T>` (bounded Chase-Lev) | Chase-Lev / Taskflow internals | — | — (internal, stable) |
 | `concurrent/disruptor.hpp` | `disruptor<T, WaitStrategy>` + `multi_producer_disruptor<T>` | the LMAX Disruptor pattern | — | handle transfer, always safe |
 | `concurrent/thread_pool.hpp` | `task_pool` interface + `mutex_` / `sharded_` / `dispatch_` / `mpmc_` / `work_stealing_task_pool` | Taskflow / TBB / `std::async` | — | moveable handle (heap core) |
@@ -495,7 +496,7 @@ asks.for_each([](const price& p) { /* in price order */ });
 - **Nobody waits for a bucket to be set up.** If another thread is still linking a bucket's marker, the bucket is entered from the one it split off, by a slightly longer walk.
 - **`insert_or_assign` replaces in one compare-and-swap.** The old element's link takes its removal mark and the new element's address together, so a reader finds the old value or the new one, never neither. The test replaces values 120,000 times under three readers that must never miss the key.
 
-**The list** is the building block, and a structure in its own right for a short ordered collection: timers, price levels near the touch, subscribers by priority. Every operation walks from the head, so it costs O(n); past a few dozen elements use the hash map, or wait for the skip list.
+**The list** is the building block, and a structure in its own right for a short ordered collection: timers, price levels near the touch, subscribers by priority. Every operation walks from the head, so it costs O(n); past a few dozen elements use the hash map, or the skip list below when order matters.
 
 What both promise, and what they do not:
 
@@ -510,6 +511,33 @@ What both promise, and what they do not:
 | **Rule of zero** | both are moveable and declare no copy, move or destructor; a move transfers the contents and leaves the source empty and usable |
 
 **Which map?** For a map behind one lock that is rarely contended, `synchronized<std::unordered_map>` is simpler and faster on one thread. `boost::concurrent_flat_map` is faster on one or two threads (open addressing: one cache miss, not a chain of them) and locks a group of slots for each operation. Choose `lock_free_hash_map` when many threads read, when a thread must never wait for another (it may be descheduled, or killed, mid-operation), or when the table must grow under load without a pause.
+
+### `lock_free_skip_list`
+
+A lock-free ordered map: the hash map's interface, O(log n), plus the queries that need order.
+
+```cpp
+snicholls::lock_free_skip_list<deadline, timer> timers;       // Compare is a template argument
+
+timers.emplace(when, callback);
+timers.insert_or_assign(when, timer(callback));               // insert, or replace in one step
+timers.erase(when);
+timers.visit(when, [](timer& t) { /* ... */ });
+
+timers.visit_first([](const deadline& d, const timer& t) { /* the earliest */ });
+timers.visit_at_least(now, [](const deadline& d, const timer& t) { /* the first not before now */ });
+timers.for_each([](const deadline& d, const timer& t) { /* in order */ });
+timers.for_each_from(now, [&](const deadline& d, const timer& t) { return d < horizon; });   // false stops
+```
+
+A skip list is a sorted list with an index over it: every element is in level 0, and each level above holds about a quarter of the one below, so a search walks right and steps down. The published lock-free designs (Fraser; Herlihy and Shavit) assume a garbage collector. On hazard pointers two things have to be settled, and this is how:
+
+- **Three hazard slots per thread, whatever the height.** The textbook search remembers a predecessor and a successor at every level, which would be 32 slots a thread here. This one holds two nodes at any moment, and an insert links its tower one level at a time, each with a search that stops at that level. Towers average four thirds of a level, so the extra searches are few.
+- **A removed node is freed only when it is out of every level, by exactly one thread.** Its inserter may still be linking upper levels while its remover unlinks them. Each node records which of the two finishes last, with one compare-and-swap; that one sweeps the node out of every level and retires it. Other threads unlink marked nodes they meet but never retire one. A test has inserters, erasers and replacers fight over the same eight keys to exercise exactly this.
+
+It promises what the list and the hash map promise (the table above), and `insert_or_assign` is the same single compare-and-swap. Two differences: it holds its keys in order, and its memory is one allocation per element with no table to grow.
+
+**Which ordered map?** On one thread a `std::map` under a mutex is as fast, and simpler. Choose `lock_free_skip_list` when several threads use the map at once (a lock around `std::map` gets slower with every thread added), or when a thread must never wait for another. If order does not matter, `lock_free_hash_map` is five to ten times faster.
 
 ### Atomic smart pointers (`moveable/atomic_smart_ptr.hpp`)
 
@@ -606,41 +634,54 @@ A map of 100,000 keys, in millions of operations per second. Lookups are of keys
 
 | 100% lookups, threads | 1 | 2 | 4 | 8 |
 |---|---:|---:|---:|---:|
-| `lock_free_hash_map` | 7.1 | 13.8 | 39.9 | 99.8 |
-| `boost::concurrent_flat_map` | 21.3 | 22.5 | 42.7 | 72.4 |
-| `std::shared_mutex` + `std::unordered_map` | 5.1 | 2.5 | 1.7 | 1.8 |
-| `std::mutex` + `std::unordered_map` | 7.3 | 3.0 | 2.3 | 1.8 |
+| `lock_free_hash_map` | 15.6 | 33.1 | 81.0 | 196.3 |
+| `boost::concurrent_flat_map` | 35.7 | 33.5 | 55.8 | 108.9 |
+| `std::shared_mutex` + `std::unordered_map` | 12.2 | 1.9 | 2.2 | 2.5 |
+| `std::mutex` + `std::unordered_map` | 21.1 | 3.8 | 4.4 | 4.7 |
+| `lock_free_skip_list` (ordered) | 2.9 | 6.4 | 13.9 | 26.9 |
+| `std::shared_mutex` + `std::map` (ordered) | 3.0 | 1.2 | 1.2 | 1.2 |
+| `std::mutex` + `std::map` (ordered) | 3.5 | 0.8 | 0.8 | 0.8 |
 
 | 90% lookups, threads | 1 | 2 | 4 | 8 |
 |---|---:|---:|---:|---:|
-| `lock_free_hash_map` | 6.4 | 13.0 | 38.1 | 90.6 |
-| `boost::concurrent_flat_map` | 14.8 | 22.0 | 36.9 | 57.5 |
-| `std::shared_mutex` + `std::unordered_map` | 5.0 | 0.9 | 0.5 | 0.3 |
-| `std::mutex` + `std::unordered_map` | 6.6 | 2.8 | 1.5 | 1.5 |
+| `lock_free_hash_map` | 11.4 | 35.4 | 77.6 | 156.5 |
+| `boost::concurrent_flat_map` | 30.1 | 32.2 | 51.8 | 85.4 |
+| `std::shared_mutex` + `std::unordered_map` | 9.7 | 1.1 | 0.6 | 0.4 |
+| `std::mutex` + `std::unordered_map` | 16.5 | 3.5 | 3.0 | 3.2 |
+| `lock_free_skip_list` (ordered) | 2.5 | 5.0 | 10.5 | 19.0 |
+| `std::shared_mutex` + `std::map` (ordered) | 2.9 | 0.7 | 0.5 | 0.3 |
+| `std::mutex` + `std::map` (ordered) | 3.3 | 0.8 | 0.6 | 0.5 |
 
 | 50% lookups, threads | 1 | 2 | 4 | 8 |
 |---|---:|---:|---:|---:|
-| `lock_free_hash_map` | 4.7 | 9.1 | 20.5 | 38.4 |
-| `boost::concurrent_flat_map` | 15.2 | 20.3 | 29.1 | 31.8 |
-| `std::shared_mutex` + `std::unordered_map` | 4.3 | 0.8 | 0.3 | 0.4 |
-| `std::mutex` + `std::unordered_map` | 7.4 | 2.3 | 1.5 | 1.4 |
+| `lock_free_hash_map` | 7.9 | 17.4 | 32.3 | 34.1 |
+| `boost::concurrent_flat_map` | 26.1 | 23.6 | 29.4 | 30.4 |
+| `std::shared_mutex` + `std::unordered_map` | 6.5 | 0.9 | 0.4 | 0.3 |
+| `std::mutex` + `std::unordered_map` | 10.1 | 2.5 | 1.9 | 2.0 |
+| `lock_free_skip_list` (ordered) | 1.9 | 3.8 | 7.4 | 14.4 |
+| `std::shared_mutex` + `std::map` (ordered) | 2.2 | 0.4 | 0.3 | 0.2 |
+| `std::mutex` + `std::map` (ordered) | 2.4 | 0.7 | 0.5 | 0.4 |
 
-- **One thread:** Boost's flat map is two to three times faster. A lookup there is one cache miss; here it is the bucket and then each node of a short chain, and each node costs a published hazard slot. That is the price of a node-based lock-free map.
-- **Many threads:** this map roughly doubles with each doubling of threads, is ahead of Boost by eight, and at eight threads is 25 to 300 times a locked `std::unordered_map`. A `shared_mutex` gets slower as readers are added, and collapses with one writer in ten.
+The map tables were measured when the machine was quieter than for the tables above, so compare rows within a table, not across them.
+
+- **One thread:** Boost's flat map is two to three times faster than the hash map. A lookup there is one cache miss; here it is the bucket and then each node of a short chain, and each node costs a published hazard slot. That is the price of a node-based lock-free map.
+- **Many threads:** this map roughly doubles with each doubling of threads until writes dominate, is ahead of Boost from four threads, and at eight is tens to hundreds of times a locked `std::unordered_map`. A `shared_mutex` gets slower as readers are added, and collapses with one writer in ten.
+- **The skip list** matches a locked `std::map` on one thread (both chase about seventeen pointers through a map this size) and, unlike it, scales: at eight threads it is 20 to 70 times faster.
 - **On Linux** (Docker on the same machine) the shape is the same but the runs were too noisy to tabulate. Two things held across them. The asymmetric barrier barely moves these numbers, because cache misses dominate a lookup in a table this size. And with half the operations writing, the barrier call at each scan costs throughput at eight threads (about a third in these runs); `hand_over_batches` with a reclaimer thread is the reclamation to choose there.
 
 Folly's `hazptr` and `UMPMCQueue` are wired into the benchmark (`make bench-hazard HAZARD_FOLLY=1`) but have not been measured: Folly did not build on the reference machine.
 
 ### How it is tested
 
-69 tests in the main suite, so every CI job runs them, MSVC's and the ThreadSanitizer and ASan jobs included:
+81 tests in the main suite, so every CI job runs them, MSVC's and the ThreadSanitizer and ASan jobs included:
 
 - **Every node accounted for:** a protected node survives a scan and an unprotected one does not; a thread's exit, a domain's destruction and a move each leave nothing lost and nothing leaked; a `Reclaim` may itself retire.
 - **Handles:** moved, swapped, handed to another thread and destroyed there, more of them at once than a block holds, and one destroyed late in its thread's exit.
 - **Under contention:** readers by index and by handle against two writers; four producers and four consumers with every element seen exactly once and, for the queue, each producer's elements in order.
 - **The list and the map:** for every key, successful inserts minus successful erases across six threads equals what is left; a key that is never removed is never missed while its neighbours churn, while three writers make the table double, and while its value is replaced 120,000 times; 300 keys sharing one hash, and sharing sixteen.
+- **The skip list:** everything the map is put through, and: 20,000 scattered keys come back in order; the first, at-least and range queries; lasting keys never missed by a lookup or a walk while their neighbours churn; six threads inserting, erasing and replacing the same eight keys, so that a node's inserter and its remover meet while its tower is still going up.
 - **The atomic smart pointers:** every object destroyed exactly once and never while a `protected_ptr` holds it, across a store, a move, another thread and the end of the pointer itself; `std::atomic<std::shared_ptr>`'s contract as one test body, run against the standard's too where there is one; reference counts after every operation; four threads incrementing through `update` and through `compare_exchange` with nothing lost.
-- **Linearizability:** 400 recorded histories of three threads per structure, each checked exhaustively against a sequential model (after Wing and Gong): a stack, a queue, and a map for the list and the hash map, once more with every key given the same hash. The checker has its own tests, which confirm it refuses histories a stack, a queue or a map could not have produced.
+- **Linearizability:** 400 recorded histories of three threads per structure, each checked exhaustively against a sequential model (after Wing and Gong): a stack, a queue, and a map for the list, the hash map (once more with every key given the same hash) and the skip list. The checker has its own tests, which confirm it refuses histories a stack, a queue or a map could not have produced.
 - **Sanitizers:** clean under ThreadSanitizer and under ASan with UBSan on Linux, GCC 13 and Clang 18, five runs each, with the asymmetric barrier active in the ASan and plain builds.
 
 ## Memory-mapped storage (`mmap/`)
@@ -1363,7 +1404,7 @@ Working programs, not snippets. Each builds and runs with one make target, and m
 | [remote_compute_demo](demos/remote_compute/remote_compute_demo.cpp) | `make demo-remote` | remote `std::async` / `std::invoke` on named machines, over this library's TCP and thread pools: kernels dispatched by a compile-time perfect hash, a field-wise binary wire format refused on a signature mismatch, mutual HMAC-SHA256 authentication, long jobs with progress and cancel, health pings, sessions that survive a reconnect, and UDP discovery. The self-test puts the client and every worker in one process on 127.0.0.1, so CI runs the whole protocol on one runner. C++20 and POSIX (the library stays C++17); [details below](#remote-execution-demo) |
 | [tokenizer_bench](demos/tokenizer/tokenizer_bench.cpp) | `make bench-tokenizer` | byte-level BPE, the tokenizer of GPT-4 and its relatives, **token for token tiktoken's**: on GPT-4's vocabulary level with toktok, the fastest of the eleven encoders we raced, at 32 threads (1,922 MB/s) and on new text, second to it from 2 to 16 threads, and first on every measure with a vocabulary of your own. The split pattern written as code with an SSE2 fast path, a per-thread memo of short pieces, one long text cut at proved piece boundaries across [`parallel_for`](#parallel_for), on snicholls-core's merge. Checks every document against tiktoken before timing anything. C++20 (the library stays C++17); [details below](#bpe-tokenizer-demo) |
 | [collective_demo](demos/collective_demo.cpp) | `make demo-collective` | [collectives over TCP](#collectives-over-tcp-netcollectivehpp) as data-parallel training uses them: four processes connect a full mesh, broadcast rank 0's weights and run five steps of allreduce and SGD; every rank checks every sum against the sequential rank-order reference, bit for bit, and the weights stay identical everywhere. `collective_demo rank R host:port,...` runs one rank of a real job. C++20 and POSIX |
-| [hazard_pointer_demo](demos/hazard_pointer_demo.cpp) | `make demo-hazard` | [hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp) seven ways, each with its throughput: a routing table replaced 5,000 times under four readers that never block; a pipeline of two lock-free queues and a buffer pool, held in a plain struct that is built in one place and moved to where it runs; the same workload with each thread reclaiming for itself and with a dedicated reclaimer thread; a hazard pointer made on one thread and handed to another; a session table (`lock_free_hash_map`) that grows from 16 buckets to 16,384 while four threads serve requests from it; one side of an order book (`harris_michael_list`) walked in price order while levels come and go; and settings behind `moveable_atomic_unique_ptr` and `moveable_atomic_shared_ptr`, read by four threads while two replace them. It fails if a reader sees a freed table, a job is lost or repeated, a session or a price level that should be there is missed, or anything retired is left unreclaimed |
+| [hazard_pointer_demo](demos/hazard_pointer_demo.cpp) | `make demo-hazard` | [hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp) eight ways, each with its throughput: a routing table replaced 5,000 times under four readers that never block; a pipeline of two lock-free queues and a buffer pool, held in a plain struct that is built in one place and moved to where it runs; the same workload with each thread reclaiming for itself and with a dedicated reclaimer thread; a hazard pointer made on one thread and handed to another; a session table (`lock_free_hash_map`) that grows from 16 buckets to 16,384 while four threads serve requests from it; one side of an order book (`harris_michael_list`) walked in price order while levels come and go; and settings behind `moveable_atomic_unique_ptr` and `moveable_atomic_shared_ptr`, read by four threads while two replace them; and a timer queue (`lock_free_skip_list`) that four threads schedule into and cancel from while one fires whatever is due next. It fails if a reader sees a freed table, a job is lost or repeated, a session or a price level that should be there is missed, or anything retired is left unreclaimed |
 | [time_master_demo](demos/time_master_demo.cpp) | `make demo-timemaster` | a production periodic-event scheduler (TimeMaster) rebuilt on [`event_loop`](#event_loop) in ~60 lines: closures at intervals, add-while-running from any thread, cancel by id, drift-free *and* burst-free cadence asserted, teardown measured in microseconds — and the whole scheduler is a moveable value, which its Boost.Asio ancestor never was |
 
 ### Remote execution demo
