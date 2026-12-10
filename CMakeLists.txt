@@ -91,6 +91,7 @@ if(TS_MOVEABLES_BUILD_TESTS)
         tests/tests_hazard_pointer.cpp
         tests/tests_hazard_structures.cpp
         tests/tests_atomic_smart_ptr.cpp
+        tests/tests_eventual.cpp
         tests/concepts/transport_delegate_test.cpp
         tests/concepts/hazard_reclamation_test.cpp
         tests/concepts/protocol_delegate_test.cpp

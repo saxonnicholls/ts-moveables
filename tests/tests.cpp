@@ -48,6 +48,7 @@ void run_random_tests();
 void run_hazard_pointer_tests();
 void run_hazard_structures_tests();
 void run_atomic_smart_ptr_tests();
+void run_eventual_tests();
 void run_protocol_delegate_concept_tests();
 void run_protocol_delegate_interface_tests();
 void run_ws_extension_concept_tests();
@@ -907,6 +908,7 @@ int main(int argc, char** argv)
         run_hazard_pointer_tests();
         run_hazard_structures_tests();
         run_atomic_smart_ptr_tests();
+        run_eventual_tests();
         test_once_flag();
         test_semaphore();
         test_latch();
@@ -969,6 +971,7 @@ int main(int argc, char** argv)
     run_hazard_pointer_tests();
     run_hazard_structures_tests();
     run_atomic_smart_ptr_tests();
+    run_eventual_tests();
 
     test_once_flag();
 

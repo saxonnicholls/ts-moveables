@@ -150,6 +150,11 @@ jobs:
       - name: Hazard pointer demo
         run: make demo-hazard CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
+      # eventual and nonblocking (their tests run in the main suite): the demo composes blocking functions on a
+      # pool, on threads and through std::async, and checks the answers, what was never called, and the timing
+      - name: Eventual demo
+        run: make demo-eventual CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
+
       - name: Process lifecycle - signals, config, environment, health, boot gate (tests, ASan)
         run: make test-process asan-process CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 

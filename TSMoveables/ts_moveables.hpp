@@ -35,6 +35,7 @@
 #include "concurrent/lock_free_hash_map.hpp"           // IWYU pragma: export
 #include "concurrent/lock_free_skip_list.hpp"          // IWYU pragma: export
 #include "moveable/atomic_smart_ptr.hpp"               // IWYU pragma: export
+#include "concurrent/eventual.hpp"                     // IWYU pragma: export (blocking functions, called without blocking)
 #include "moveable/signal.hpp"              // IWYU pragma: export
 #include "logging/logger.hpp"                      // IWYU pragma: export
 #include "concurrent/thread_pool.hpp"                  // IWYU pragma: export

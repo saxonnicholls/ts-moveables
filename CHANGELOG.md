@@ -11,6 +11,23 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ### Added
 
+- **`eventual<T>` and `nonblocking(executor, f)`** (`concurrent/eventual.hpp`, C++17, in the single header): write
+  blocking functions and call them without blocking. A wrapped function takes plain values or eventuals and returns
+  an `eventual` at once; the call goes to the executor only when its eventual arguments have arrived, by
+  continuation, so no thread waits for an argument, and calls that share no argument run side by side. `get()`, or
+  converting an `eventual<T>` to a `T`, is the only blocking point.
+  - **Executors:** anything with `submit`: every pool here, `task_pool&`, and the new `thread_executor`,
+    `async_executor` and `inline_executor`.
+  - **Waiting cannot deadlock a pool:** a waiter runs the call it waits for if nobody has started it, so a pool of
+    one thread can wait on its own work.
+  - **Errors:** an exception stops the chain and is rethrown by `get()`; a `result<V, E>` given to a function that
+    takes a `V` is opened for it, and an error skips the call and is passed on. Results are recognised by their
+    members, so the header does not include snicholls-core and works with its `result`.
+  - **Also:** `eventual<void>` to order two calls that share no value; `eventual_source<T>` for a value that comes
+    from elsewhere; `eventual_from` for a `std::future`; values that cannot be copied are moved through.
+  - **Cost** (`make bench-eventual`): about 2 microseconds a call, slightly less than a `std::future` on the same
+    pool (525 against 507 thousand calls a second on four workers) and nine times `std::async`.
+  - 16 tests in the main suite; `make demo-eventual` in CI.
 - **`wait`, `notify_one` and `notify_all` on `moveable_atomic_shared_ptr`**, completing the interface of C++20's
   `std::atomic<std::shared_ptr<T>>`. The pointer stays one word: waiters are kept in a table shared by all atomic
   smart pointers, keyed by the pointer's address, and a notify with nobody waiting costs one load. One test body
@@ -51,6 +68,8 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ### Fixed
 
+- **The protocol and loop-clock twin tests did not compile on Windows,** where the HTTP server and the event loop
+  do not exist. They are guarded as the other HTTP tests are.
 - **`tests/net/tests_collective.cpp`, the killed-peer test,** could fail on a fast machine: the rank that was to
   be killed 20 ms into a 50-million-float `allreduce_sum` sometimes finished it first, and then nothing failed. One
   surviving rank now joins only once the killed rank is dead, so the collective cannot finish (the way the elastic

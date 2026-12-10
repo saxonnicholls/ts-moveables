@@ -7,6 +7,7 @@
 #   make tsan    build and run the unit tests under ThreadSanitizer
 #   make asan    build and run the unit tests under Address+UB Sanitizers
 #   make demo    build and run the demo (same code as the Xcode target)
+#   make demo-eventual  blocking functions called without blocking: composition, a report, errors, a pool of one
 #   make demo-hazard  hazard pointers: a table replaced under readers, a pipeline, a session table, an order book
 #   make demo-remote  remote execution: client and workers over loopback (C++20, POSIX)
 #   make test-collective  allreduce, broadcast, barrier and all-to-all over TCP (C++20, POSIX)
@@ -473,6 +474,21 @@ build/random_bench: benchmarks/random_bench.cpp TSMoveables/random/os_random_sou
 bench-random: build/random_bench
 	./build/random_bench
 
+# eventual and nonblocking (concurrent/eventual.hpp): blocking functions, called without blocking. The tests are in
+# the main suite. The demo is C++17 and verifies itself; the benchmark compares with std::async and std::future.
+build/eventual_demo: demos/eventual_demo.cpp $(HEADERS) | build
+	$(CXX) $(CORE_INC) -ITSMoveables -std=c++17 -Wall -Wextra -pedantic -O2 $(EXTRA_FLAGS) -pthread \
+	    demos/eventual_demo.cpp -o $@ $(LDLIBS)
+
+demo-eventual: build/eventual_demo
+	./build/eventual_demo
+
+build/eventual_bench: benchmarks/eventual_bench.cpp $(HEADERS) | build
+	$(CXX) $(CORE_INC) -ITSMoveables -std=c++17 -O3 -DNDEBUG -pthread benchmarks/eventual_bench.cpp -o $@ $(LDLIBS)
+
+bench-eventual: build/eventual_bench
+	./build/eventual_bench
+
 # Hazard pointers (concurrent/hazard_pointer.hpp) and the structures built on them. Their tests are in the main
 # suite (and so under `make tsan` and `make asan`). The demo is C++17 and verifies itself. The benchmark compares
 # with Boost (Lockfree, concurrent_flat_map) when its headers are found (BOOST_INC to say where), moodycamel (benchmarks/third_party), and
@@ -633,4 +649,4 @@ check: check-msvc check-tests check-version
 clean:
 	rm -rf build
 
-.PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard bench-hazard-docker test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean
+.PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard bench-hazard-docker demo-eventual bench-eventual test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean

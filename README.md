@@ -9,6 +9,7 @@ We often need to move, so called "immovable" objects in C++ such as atomics, mut
 - **[`synchronized<T>`](#synchronizedt)** — a value bonded to its mutex, reachable only under the lock, plus ready-made thread-safe heterogeneous containers (variant / tuple / any / type map / bag)
 - **[`circular_buffer`](#circular_buffer)** — a wait-free SPSC ring with two honest cache-line-separated atomics; ~2 ns/op batched
 - **[`disruptor`](#disruptor)** — the LMAX pattern: pre-allocated events, consumer dependency graphs, batch consumption, single **and** multi-producer; ~1 ns/event batched
+- **[`eventual` and `nonblocking`](#eventual-and-nonblocking-concurrenteventualhpp)** — write blocking functions and call them without blocking: one wrapper per function, results passed to the next call before they exist, no thread waiting on an argument, on any pool, `std::thread` or `std::async`
 - **[hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp)** — safe memory reclamation for lock-free structures: the C++26 `<hazard_pointer>` interface member for member, plus domains that are moveable values, handles that cross threads, a reader path that is a plain store where the operating system allows it, and a choice of where reclamation runs. On them, an unbounded lock-free stack and queue, an ordered list, a hash map that grows without moving anything, an ordered map (a skip list), and atomic `unique_ptr` and `shared_ptr` whose readers take no lock and no reference
 - **[`intern_pool`](#intern_pool)** — content-addressed interning: identical values collapse to one shared, immutable instance (equal data ⇒ one pointer), self-cleaning via weak references, collision-safe by exact compare
 - **[`moveable_signal`](#moveable_signal)** — thread-safe signal/slot whose connections survive moves, with no lock held while slots run
@@ -62,6 +63,7 @@ No special member functions to write; the rule of zero is back. **Now reach for:
 | You want to… | Use |
 |---|---|
 | make a class holding a mutex / atomic / cv / … **moveable** | the [moveable primitive](#the-types) — `moveable_mutex`, `moveable_atomic`, `moveable_semaphore`, `moveable_latch`, … |
+| call **blocking functions without blocking**, and pass results on before they exist | [`nonblocking(executor, f)` and `eventual<T>`](#eventual-and-nonblocking-concurrenteventualhpp) |
 | touch a value **only under its lock** | [`synchronized<T>`](#synchronizedt) (+ heterogeneous `variant` / `tuple` / `any` / type-map / bag) |
 | **publish a latest value** to many readers — a quote, a portfolio, a limit | [`seqlock<T>`](#seqlock) — readers write nothing shared, the writer never waits |
 | **hand off between two threads**, lock-free | [`circular_buffer<T>`](#circular_buffer) — reach for `push_n`/`pop_n` when you need throughput |
@@ -148,6 +150,7 @@ Moved-from objects are always left valid and usable.
 | `concurrent/intern_pool.hpp` | `intern_pool<T, Hash, Eq>` — content-addressed interning (hash-consing) | `boost::flyweight` | — (would fork identity) | quiescent; canonical pointers survive |
 | `concurrent/mpmc_queue.hpp` | `mpmc_queue<T>` (bounded, lock-free) | Vyukov bounded MPMC / moodycamel | — | quiescent, contents transfer |
 | `concurrent/hazard_pointer.hpp` | `hazard_pointer`, `hazard_pointer_obj_base`, `make_hazard_pointer` (the C++26 interface) + `hazard_domain`, `static_hazard_domain`, `basic_hazard_pointer`, `hazard_guard`, `hazard_reclaimer` | C++26 `<hazard_pointer>` / `folly::hazptr` | — | the domain takes its engine with it; a handle transfers its slot |
+| `concurrent/eventual.hpp` | `eventual<T>`, `nonblocking(executor, f)`, `eventual_source<T>`, `thread_executor`, `async_executor`, `inline_executor` | `std::future` + `std::async` / `folly::Future` / HPX `dataflow` | shares the value (a handle) | the handle |
 | `concurrent/treiber_stack.hpp` | `treiber_stack<T>` (unbounded, lock-free LIFO) | `boost::lockfree::stack` | — | quiescent, contents transfer |
 | `concurrent/michael_scott_queue.hpp` | `michael_scott_queue<T>` (unbounded, lock-free FIFO) | `boost::lockfree::queue` / `folly::UMPMCQueue` | — | quiescent, contents transfer |
 | `concurrent/harris_michael_list.hpp` | `harris_michael_list<T, Compare>` (lock-free ordered set) | `cds::container::MichaelList` | — | quiescent, contents transfer |
@@ -356,6 +359,92 @@ deliberately *not* wired into the hub's publish hot path: hashing a full frame o
 every publish costs more than the allocation a hit would save, so the win there is
 the shared-frame fan-out (see [`ws_broadcast_hub`](#ws_broadcast_hub)), not
 interning. Right tool, placed where it pays.
+
+## `eventual` and `nonblocking` (`concurrent/eventual.hpp`)
+
+Write blocking functions. Call them without blocking.
+
+```cpp
+int         fast();
+std::string slow();                              // blocks for a while
+std::string combine(int, std::string);           // plain values in, plain value out
+
+auto fast_    = snicholls::nonblocking(pool, fast);      // wrap each function, once
+auto slow_    = snicholls::nonblocking(pool, slow);
+auto combine_ = snicholls::nonblocking(pool, combine);
+
+auto a = fast_();                                // eventual<int>: returns at once
+auto b = slow_();                                // eventual<std::string>: returns at once
+auto c = combine_(a, b);                         // returns at once: b does not exist yet, and nobody waits for it
+
+std::string answer = c;                          // the one line that blocks
+```
+
+An `eventual<T>` is a value that will exist. A wrapped function takes plain values or eventuals and returns an eventual at once. The call is handed to the executor only when every eventual it was given has arrived, and that is done by continuation: **no thread waits for an argument**. Which call waits on which is simply how you passed the results around; two calls that share no argument run side by side. Converting an `eventual<T>` to a `T`, or `get()`, is the only thing that blocks, and it belongs to the code that finally needs the answer.
+
+`std::future` cannot be composed like this. It has no continuation, so handing one result to the next call costs a thread blocked in `get()`: a chain of a thousand `std::async` calls is a thousand threads.
+
+| | |
+|---|---|
+| **The executor** | anything with `submit(callable)`: every pool here, `task_pool&` when the pool is chosen at run time, `thread_executor` (a `std::thread` per call), `async_executor` (`std::async`), `inline_executor` (the calling thread, for tests) |
+| **Arguments** | a plain value is kept and then moved into the call; an eventual is read where it is; an eventual given up with `std::move` has its value moved into the call (for a `unique_ptr`); a reference goes in `std::ref` |
+| **Order** | only what the data says. Where one call must follow another for its side effect, pass the first's `eventual<void>` to the second: it is waited for, then dropped from the arguments |
+| **Waiting inside a pool** | never deadlocks it. A thread that waits on a call that has not started runs that call itself, and the calls it depends on first; it blocks only on a call another thread is running at that moment. A pool of one thread can wait on its own work |
+| **Exceptions** | kept in the eventual. A call that takes a failed eventual is not made; its own eventual carries the same exception, and `get()` rethrows the original |
+| **Results** | when a function takes a `V` and is given a `result<V, E>`, the result is opened for it. On an error the function is not called and the error is passed on, in a result of what the function would have returned. A function that takes the `result` itself is given it as it is |
+| **Values from elsewhere** | `eventual_source<T>` is the writing end, set once from any thread: an event-loop callback, a message. `eventual_from(executor, std::future)` brings another library's future in, at the cost of one blocked call |
+| **Not blocking** | `ready()`, `failed()`, `try_get()` |
+
+With snicholls-core's `result`, a chain of functions that know nothing about results short-circuits the way `SNICHOLLS_TRY` would:
+
+```cpp
+result<customer, error> find_customer(int id);                     // blocks: a database
+result<int, error>      count_orders(int id);                      // blocks: another service
+std::string             format_report(const customer&, int);       // plain values: no result, no future, no thread
+
+auto c      = find_customer_(id);
+auto n      = count_orders_(id);                 // runs beside find_customer: they share nothing
+auto report = format_report_(c, n);              // eventual<result<std::string, error>>
+// If either lookup fails, format_report is never called and report holds that error.
+```
+
+The header itself is C++17 and does not include snicholls-core: a result is recognised by its members (`is_ok`, `unwrap_unchecked`, `map`, `and_then`), so it works with core's `result` and with any type shaped like it.
+
+**What it does not do.** It makes blocking code concurrent and composable; it does not make it cheap.
+
+- A function that sleeps or reads a socket still holds a thread while it does. Ten blocking calls at once need ten threads, and a pool of four will run four and queue six. For I/O that holds no thread, use the [event loop](#event_loop).
+- Branching on a value needs the value: `if (text.get().empty())` blocks. Put the branch inside a wrapped function and it does not.
+- A plain argument is moved into the call, and a reference in `std::ref` must outlive it.
+- There is no cancellation yet: a call whose result nobody wants still runs.
+
+### What it costs
+
+`make bench-eventual`, macOS, Apple Clang `-O3`, on the development machine; thousands per second. The function does nothing, so this is the mechanism alone.
+
+| One call, started and waited for | 1 worker | 4 workers | 8 workers |
+|---|---:|---:|---:|
+| `nonblocking(pool, f)` → `eventual` | 547 | 525 | 623 |
+| `async(pool, f)` → `std::future`, the same pool | 495 | 507 | 507 |
+| `std::async(std::launch::async, f)` | 58 | | |
+
+| A chain, each call taking the last one's result | 10 long | 100 long | 1,000 long |
+|---|---:|---:|---:|
+| `eventual`, 4 workers | 588 | 354 | 330 |
+| `std::async`, each stage blocked on the one before | 48 | 56 | 56 |
+
+A call through `nonblocking` costs about 2 microseconds, slightly less than a `std::future` on the same pool, and a dependent call costs about 3. A tree that sums 1,024 values in pairs (2,047 calls, each inner one taking two results) runs at 340 thousand calls a second. It is the right tool for functions that take microseconds or more; do not wrap an addition.
+
+### How it is tested
+
+16 tests in the main suite. Nothing sleeps to make a point: a call is held back by a gate the test opens when it chooses, so "not ready yet" is a fact and not a race against a clock.
+
+- On a pool of one thread, 41 dependent calls are composed on a value that does not exist; other work still goes through the pool, and nothing has been called.
+- Two calls that share no argument each wait to see the other running.
+- A wrapped function waits on wrapped calls, three levels deep, on a pool of one thread.
+- An exception at the head of a chain: nothing downstream is called, and `get()` rethrows the original.
+- Results: opened, passed on, not wrapped twice, first error of two; once with a result type written for the test and, as C++20, again with snicholls-core's own.
+- Every executor runs the same body: a pool, `task_pool&`, `thread_executor`, `async_executor`, `inline_executor`.
+- Four threads build and wait on 240 trees of 63 calls each, on four workers and again on one.
 
 ## Hazard pointers (`concurrent/hazard_pointer.hpp`)
 
@@ -1442,6 +1531,7 @@ Working programs, not snippets. Each builds and runs with one make target, and m
 | [remote_compute_demo](demos/remote_compute/remote_compute_demo.cpp) | `make demo-remote` | remote `std::async` / `std::invoke` on named machines, over this library's TCP and thread pools: kernels dispatched by a compile-time perfect hash, a field-wise binary wire format refused on a signature mismatch, mutual HMAC-SHA256 authentication, long jobs with progress and cancel, health pings, sessions that survive a reconnect, and UDP discovery. The self-test puts the client and every worker in one process on 127.0.0.1, so CI runs the whole protocol on one runner. C++20 and POSIX (the library stays C++17); [details below](#remote-execution-demo) |
 | [tokenizer_bench](demos/tokenizer/tokenizer_bench.cpp) | `make bench-tokenizer` | byte-level BPE, the tokenizer of GPT-4 and its relatives, **token for token tiktoken's**: on GPT-4's vocabulary level with toktok, the fastest of the eleven encoders we raced, at 32 threads (1,922 MB/s) and on new text, second to it from 2 to 16 threads, and first on every measure with a vocabulary of your own. The split pattern written as code with an SSE2 fast path, a per-thread memo of short pieces, one long text cut at proved piece boundaries across [`parallel_for`](#parallel_for), on snicholls-core's merge. Checks every document against tiktoken before timing anything. C++20 (the library stays C++17); [details below](#bpe-tokenizer-demo) |
 | [collective_demo](demos/collective_demo.cpp) | `make demo-collective` | [collectives over TCP](#collectives-over-tcp-netcollectivehpp) as data-parallel training uses them: four processes connect a full mesh, broadcast rank 0's weights and run five steps of allreduce and SGD; every rank checks every sum against the sequential rank-order reference, bit for bit, and the weights stay identical everywhere. `collective_demo rank R host:port,...` runs one rank of a real job. C++20 and POSIX |
+| [eventual_demo](demos/eventual_demo.cpp) | `make demo-eventual` | [`eventual` and `nonblocking`](#eventual-and-nonblocking-concurrenteventualhpp) four ways: three blocking functions composed in microseconds on a pool, on a `std::thread` per call and through `std::async`; a report built from three lookups that the wrapper runs side by side (194 ms where one after another is 400 ms); the same report when a lookup fails, where the functions after it are never called; and a call waiting on a hundred others on a pool of one thread. It fails if an answer is wrong, something ran that should not have, or composing took the time of the work |
 | [hazard_pointer_demo](demos/hazard_pointer_demo.cpp) | `make demo-hazard` | [hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp) eight ways, each with its throughput: a routing table replaced 5,000 times under four readers that never block; a pipeline of two lock-free queues and a buffer pool, held in a plain struct that is built in one place and moved to where it runs; the same workload with each thread reclaiming for itself and with a dedicated reclaimer thread; a hazard pointer made on one thread and handed to another; a session table (`lock_free_hash_map`) that grows from 16 buckets to 16,384 while four threads serve requests from it; one side of an order book (`harris_michael_list`) walked in price order while levels come and go; and settings behind `moveable_atomic_unique_ptr` and `moveable_atomic_shared_ptr`, read by four threads while two replace them; and a timer queue (`lock_free_skip_list`) that four threads schedule into and cancel from while one fires whatever is due next. It fails if a reader sees a freed table, a job is lost or repeated, a session or a price level that should be there is missed, or anything retired is left unreclaimed |
 | [time_master_demo](demos/time_master_demo.cpp) | `make demo-timemaster` | a production periodic-event scheduler (TimeMaster) rebuilt on [`event_loop`](#event_loop) in ~60 lines: closures at intervals, add-while-running from any thread, cancel by id, drift-free *and* burst-free cadence asserted, teardown measured in microseconds — and the whole scheduler is a moveable value, which its Boost.Asio ancestor never was |
 
