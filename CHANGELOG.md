@@ -60,8 +60,8 @@ git tag, and `make check-version` fails if those three ever disagree.
 - **`wait`, `notify_one` and `notify_all` on `moveable_atomic_shared_ptr`**, completing the interface of C++20's
   `std::atomic<std::shared_ptr<T>>`. The pointer stays one word: waiters are kept in a table shared by all atomic
   smart pointers, keyed by the pointer's address, and a notify with nobody waiting costs one load. One test body
-  runs against this and against the standard's where the standard library has it, except the 2,000-round handover,
-  which is not run on libstdc++'s: there it stops on a machine with two cores (see Fixed).
+  runs against this and against the standard's where the standard library has it and is not libstdc++, whose
+  `wait` fails the test on a machine with two cores (see Fixed).
 - **Concept twins for `protocol_delegate`, `connection_host`, `ws_extension` and `loop_clock`**, each with
   adapters both ways and a conformance kit, as `transport_delegate` and the hazard reclamation already had:
   - `concepts/protocol_delegate.hpp`: `protocol_delegate_like` and `connection_host_like` (and the C++17 traits),
@@ -98,11 +98,12 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ### Fixed
 
-- **The unit tests no longer stop on Linux machines with two cores.** The wait and notify test ran a 2,000-round
-  handover on libstdc++'s `std::atomic<std::shared_ptr>` as the comparison, and that half stopped on two cores
-  with GCC 13 and with clang on libstdc++ 13 (six runs of six; none on sixteen cores). `moveable_atomic_shared_ptr`
-  passes the same handover on both. CI's Linux runners have few cores, so every Linux job since the test was added
-  ran until its six-hour limit. The handover is now compared only where the standard library is not libstdc++.
+- **The unit tests no longer stop or fail on Linux machines with two cores.** The wait and notify test ran on
+  libstdc++'s `std::atomic<std::shared_ptr>` as the comparison, and on two cores that half fails (libstdc++ 13,
+  with GCC and with clang; never on sixteen cores): its `wait` returns while the pointer is unchanged (5 runs of
+  12 at `-O0`), and a 2,000-round handover stops (6 runs of 6). `moveable_atomic_shared_ptr` passes both. CI's
+  Linux runners have few cores, so every Linux job since the test was added ran until its six-hour limit. Wait
+  and notify are now compared with the standard's only where the standard library is not libstdc++.
 - **`demo-eventual` no longer judges by the clock** whether three lookups ran side by side: it counts how many are
   inside their functions at once and requires three. A slow CI runner failed the timing bound.
 - **`eventual`: a pool thread could enter an executor that had just been destroyed.** A waiter can run a call

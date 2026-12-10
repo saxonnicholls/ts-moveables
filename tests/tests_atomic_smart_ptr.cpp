@@ -402,19 +402,16 @@ void test_shared_waits()
     atomic_shared_ptr_handover<shared_atomic>();
     shared_atomic::collect();
     assert(payload::alive.load() == 0);
-#if defined(__cpp_lib_atomic_shared_ptr) && defined(__cpp_lib_atomic_wait)
+#if defined(__cpp_lib_atomic_shared_ptr) && defined(__cpp_lib_atomic_wait) && defined(__GLIBCXX__)
+    // Not compared with libstdc++'s std::atomic<std::shared_ptr>, which fails this test on a machine with two
+    // cores (libstdc++ 13, with GCC and with clang): its wait() returns while the pointer is unchanged, and the
+    // handover stops. Ours passes on two cores and on sixteen.
+    pass("moveable_atomic_shared_ptr: wait and notify, no wake-up lost (not compared with libstdc++'s, which fails this test on two cores)");
+#elif defined(__cpp_lib_atomic_shared_ptr) && defined(__cpp_lib_atomic_wait)
     atomic_shared_ptr_waits<std::atomic<std::shared_ptr<payload>>>();
-    assert(payload::alive.load() == 0);
-#if defined(__GLIBCXX__)
-    // libstdc++'s std::atomic<std::shared_ptr> stops in the handover on a machine with two cores (GCC 13 and
-    // clang with libstdc++ 13, every run of six), and passes on sixteen. Ours passes on both, so the handover
-    // is not compared there.
-    pass("moveable_atomic_shared_ptr: wait and notify, no wake-up lost (the standard's passes all but the handover, which libstdc++ loses on two cores)");
-#else
     atomic_shared_ptr_handover<std::atomic<std::shared_ptr<payload>>>();
     assert(payload::alive.load() == 0);
     pass("moveable_atomic_shared_ptr: wait and notify, no wake-up lost (the same test passes on the standard's)");
-#endif
 #else
     pass("moveable_atomic_shared_ptr: wait and notify, no wake-up lost (this standard library has none to compare)");
 #endif
