@@ -9,6 +9,53 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+### Added
+
+- **`wait`, `notify_one` and `notify_all` on `moveable_atomic_shared_ptr`**, completing the interface of C++20's
+  `std::atomic<std::shared_ptr<T>>`. The pointer stays one word: waiters are kept in a table shared by all atomic
+  smart pointers, keyed by the pointer's address, and a notify with nobody waiting costs one load. One test body
+  runs against this and against the standard's where the standard library has it.
+- **Concept twins for `protocol_delegate`, `connection_host`, `ws_extension` and `loop_clock`**, each with
+  adapters both ways and a conformance kit, as `transport_delegate` and the hazard reclamation already had:
+  - `concepts/protocol_delegate.hpp`: `protocol_delegate_like` and `connection_host_like` (and the C++17 traits),
+    `protocol_adapter`, `delegate_protocol`, `connection_host_adapter`, `connection_host_ref`,
+    `make_protocol_factory`; `interfaces/protocol_delegate_conformance.hpp`: `check_protocol_delegate`,
+    `check_protocol_refuses`, `check_connection_host`.
+  - `concepts/ws_extension.hpp`: `ws_extension_like`, `ws_extension_adapter`, `delegate_ws_extension`,
+    `make_ws_extension_factory`; `interfaces/ws_extension_conformance.hpp`: `check_ws_extension`. permessage-deflate
+    runs through it in the Autobahn echo server, the one binary that links zlib.
+  - `concepts/loop_clock.hpp`: `loop_clock_like`, `loop_clock_adapter`, `any_loop_clock`;
+    `interfaces/loop_clock_conformance.hpp`: `check_loop_clock`. `loop_clock` itself moved from `event/clock.hpp`
+    to `interfaces/loop_clock.hpp`; `event/clock.hpp` includes it, so nothing that included the old header changes.
+  - Members the interface defaults are optional in the concept. 14 tests, all in the main suite.
+- **`make bench-hazard-docker`** (`benchmarks/hazard_bench_docker.sh`, `docker/hazard-bench/Dockerfile`): the hazard
+  pointer benchmark on Linux beside Folly (`hazptr`, `UMPMCQueue`, `ConcurrentHashMap`, `ConcurrentSkipList`) and
+  libcds (`MSQueue`, `TreiberStack`, `SplitListMap`, `SkipListMap`, on its hazard pointers), in an image derived
+  from tooling's Ubuntu 24.04 image. Benchmark only: the library depends on neither.
+
+### Changed
+
+- **A protected read is about three times faster on Linux and Windows.** The first comparison with Folly showed its
+  hazard pointer read at 998 million a second against 311 million here. The cause was that the reader asked at run
+  time, twice per read, which barrier the process had. That is now a compile-time constant on Windows, x86 Linux
+  and macOS (`TS_MOVEABLES_HAZARD_ASYMMETRIC` in `concurrent/hazard_barrier.hpp`), and a read went from 2.8 ns to
+  0.8 ns: 781 million a second through a `hazard_pointer`, against Folly's 775 million.
+  - On x86 Linux a kernel or sandbox that refuses `membarrier` no longer makes readers pay: the reclaimer falls back
+    to an `mprotect` call that interrupts every core, as Folly and the .NET runtime do.
+    `TS_MOVEABLES_HAZARD_NO_MEMBARRIER` takes that path on any kernel, for testing it.
+  - ARM64 Linux still decides once at first use, because that method proves nothing there.
+  - `hazard_asymmetric()` is `constexpr` where the choice is fixed.
+- **`work_stealing_task_pool`'s task node** erases its callable with one function pointer where it had a vtable. It
+  is a private detail of the pool and never was an interface, so it now has no pure virtual function to twin. A
+  task that throws no longer leaks its node.
+
+### Fixed
+
+- **`tests/net/tests_collective.cpp`, the killed-peer test,** could fail on a fast machine: the rank that was to
+  be killed 20 ms into a 50-million-float `allreduce_sum` sometimes finished it first, and then nothing failed. One
+  surviving rank now joins only once the killed rank is dead, so the collective cannot finish (the way the elastic
+  test beside it already worked). It sank the first macOS ARM64 build of the v1.12.0 tag.
+
 ## [1.14.0] — 2026-12-09
 
 ### Added

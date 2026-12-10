@@ -404,7 +404,7 @@ me.retire(unlinked);
 | `basic_hazard_pointer<Domain>` (`hazard_pointer` is this on the standard's domain) | a **moveable handle** that owns one slot outright. It can be made on one thread and moved to, used on and destroyed on another, and `protect` is the same single store wherever it runs. It is a `unique_ptr` inside, so a class holding one keeps the rule of zero | the protection must travel: across a scope, into a task, to another thread |
 | `hazard_guard<Domain>` | the same, immovable | a scope |
 
-**What a reader pays.** Publishing a slot has to be ordered before re-reading the source, which is a store-load barrier on every `protect`. Where the operating system can impose that barrier on every thread from outside (`membarrier` on Linux 4.14+, `FlushProcessWriteBuffers` on Windows), the reader does a plain store and the reclaimer pays instead, once per scan. macOS and the BSDs have no such call, and a Linux kernel or sandbox may refuse it; there the reader's store is `seq_cst`. The choice is made once per process and `hazard_asymmetric()` reports it. Each thread's slots sit on their own cache lines and are found through `thread_local` storage, with a four-way cache so a thread working on several domains at once finds each without a search.
+**What a reader pays.** Publishing a slot has to be ordered before re-reading the source, which is a store-load barrier on every `protect`. Where the operating system can impose that barrier on every thread from outside (`membarrier` on Linux 4.14+, `FlushProcessWriteBuffers` on Windows), the reader does a plain store and the reclaimer pays instead, once per scan. macOS and the BSDs have no such call; there the reader's store is `seq_cst`. Which it is, is fixed when the library is compiled wherever the platform allows, so the reader's path has no test in it: asking at run time measured 2.8 ns a read against 0.8 ns. On x86 Linux a kernel or sandbox that refuses `membarrier` makes the reclaimer fall back to an `mprotect` call that interrupts every core (how Folly and the .NET runtime do it), and readers are unaffected; ARM64 Linux, where that method proves nothing, decides once at first use. `hazard_asymmetric()` reports the choice. Each thread's slots sit on their own cache lines and are found through `thread_local` storage, with a four-way cache so a thread working on several domains at once finds each without a search.
 
 **Where reclamation runs is a choice,** and a contract in both of the library's forms: a concept (`concepts/hazard_reclamation.hpp`, a template argument, no virtual call) and a pure virtual interface (`interfaces/hazard_reclamation.hpp`, chosen at run time), with adapters both ways and one conformance kit (`check_hazard_reclamation`) for any implementation of either.
 
@@ -561,10 +561,11 @@ auto view = shared.protect();                  // or look without taking a refer
 
 | | `moveable_atomic_unique_ptr<T, D>` | `moveable_atomic_shared_ptr<T>` |
 |---|---|---|
-| **Standard equivalent** | none | C++20 `std::atomic<std::shared_ptr<T>>`: `load`, `store`, `exchange`, `compare_exchange_weak` and `_strong`, conversion, assignment. One test body runs against both. Not provided: `wait` and `notify` |
+| **Standard equivalent** | none | C++20 `std::atomic<std::shared_ptr<T>>`, all of it: `load`, `store`, `exchange`, `compare_exchange_weak` and `_strong`, `wait`, `notify_one`, `notify_all`, conversion, assignment. The same test bodies run against both |
 | **A reader gets** | `load()`: a `protected_ptr<T>`, which keeps that one object alive while it lives. It moves, to another thread too, and may outlive the atomic pointer | `load()`: a `shared_ptr` of its own. `protect()`: a `protected_ptr<T>`, with no reference count touched |
 | **A reader costs** | one published hazard slot; nothing other threads read is written | `load()` writes the reference count, a line every reader shares. `protect()` costs what the unique pointer's `load()` does |
 | **A writer** | `store`, `emplace`, `reset`, `compare_exchange(expected_view, desired)`, `update(f)` | `store`, `exchange`, `compare_exchange` |
+| **Waiting for a change** | not provided | `wait(old)` blocks until the pointer is no longer `old`; `notify_one` and `notify_all` wake waiters. The pointer stays one word: waiters are kept in a table shared by all atomic smart pointers, and a notify with nobody waiting costs one load |
 | **Move** | takes the pointer; the source is null, as a moved `unique_ptr` is | takes the pointer; the source is null |
 | **Copy** | not copyable | shares the object, as copying a `shared_ptr` does |
 | **Size** | one pointer | one pointer |
@@ -597,16 +598,21 @@ Protected reads of one shared object while a writer replaces it 10,000 times a s
 
 A protected read costs about 7 ns and scales linearly, because readers write only their own cache line. `shared_ptr` and `shared_mutex` get slower as readers are added, because every reader writes the same one. At eight readers that is a factor of 80 and more. The atomic smart pointers sit between: a `load` that returns a `protected_ptr` takes a slot and gives it back each time, about 13 ns, and scales the same way. `moveable_atomic_shared_ptr::load` hands out a real `shared_ptr`, so it shares the reference count as the standard's does; it is still about twice as fast, because it takes no lock.
 
-The same benchmark on Linux (Ubuntu 24.04 in Docker on the same machine, GCC 13 `-O3`), where readers get the plain store, beside the same build with the `seq_cst` store forced (`-DTS_MOVEABLES_HAZARD_SYMMETRIC`):
+The same benchmark on Linux (Ubuntu 24.04 in Docker on the same machine, GCC 13 `-O3`), where readers get the plain store, beside Folly's hazard pointers (`make bench-hazard-docker`):
 
 | readers | 1 | 2 | 4 | 8 |
 |---|---:|---:|---:|---:|
-| by index, plain store (asymmetric barrier) | 340 | 699 | 1368 | 2461 |
-| `hazard_pointer` handle, plain store | 440 | 868 | 1711 | 3192 |
-| by index, `seq_cst` store | 127 | 263 | 522 | 953 |
-| `hazard_pointer` handle, `seq_cst` store | 133 | 252 | 476 | 1015 |
+| hazard slot by index (`local().protect`) | 672 | 1315 | 2368 | 4228 |
+| `hazard_pointer` handle (the C++26 interface) | 781 | 1473 | 2972 | 5057 |
+| `folly::hazptr_holder` | 775 | 1574 | 2884 | 5258 |
+| `moveable_atomic_shared_ptr::protect` | 89 | 178 | 319 | 597 |
+| `moveable_atomic_shared_ptr::load` (a `shared_ptr`) | 40 | 21 | 19 | 18 |
+| `std::atomic_load` of a `shared_ptr` | 20 | 8 | 10 | 9 |
+| `std::shared_mutex`, shared lock | 45 | 15 | 12 | 11 |
 
-The asymmetric barrier makes a protected read about three times cheaper: under 3 ns, and over three billion reads a second across eight readers. It moves the cost to the scan, which is why `scan_on_retire` scans sixteen times less often there: with a scan every 64 retires, the queue at 4 + 4 managed 0.37 million elements a second on Linux; every 1,024, it manages 3.0 million.
+With the plain store a protected read costs about 1.3 ns, five times less than with the `seq_cst` store macOS must use, and five billion reads a second across eight readers. That is level with Folly, which is the reference for this technique. It was not at first: this library used to ask at run time which barrier the process had, and the first comparison showed Folly three times faster (998 against 311 million a second). The question itself was the cost, so it is now settled at compile time.
+
+The plain store moves the cost to the scan, which is why `scan_on_retire` scans sixteen times less often there: with a scan every 64 retires, the queue at 4 + 4 managed 0.37 million elements a second on Linux; every 1,024, it manages 3.6 million.
 
 Two million elements through each structure, in millions per second:
 
@@ -667,9 +673,41 @@ The map tables were measured when the machine was quieter than for the tables ab
 - **One thread:** Boost's flat map is two to three times faster than the hash map. A lookup there is one cache miss; here it is the bucket and then each node of a short chain, and each node costs a published hazard slot. That is the price of a node-based lock-free map.
 - **Many threads:** this map roughly doubles with each doubling of threads until writes dominate, is ahead of Boost from four threads, and at eight is tens to hundreds of times a locked `std::unordered_map`. A `shared_mutex` gets slower as readers are added, and collapses with one writer in ten.
 - **The skip list** matches a locked `std::map` on one thread (both chase about seventeen pointers through a map this size) and, unlike it, scales: at eight threads it is 20 to 70 times faster.
-- **On Linux** (Docker on the same machine) the shape is the same but the runs were too noisy to tabulate. Two things held across them. The asymmetric barrier barely moves these numbers, because cache misses dominate a lookup in a table this size. And with half the operations writing, the barrier call at each scan costs throughput at eight threads (about a third in these runs); `hand_over_batches` with a reclaimer thread is the reclamation to choose there.
+### Against Folly and libcds
 
-Folly's `hazptr` and `UMPMCQueue` are wired into the benchmark (`make bench-hazard HAZARD_FOLLY=1`) but have not been measured: Folly did not build on the reference machine.
+`make bench-hazard-docker` runs the same benchmark on Linux beside Folly and libcds, in an image derived from tooling's Ubuntu 24.04 image (`docker/hazard-bench/Dockerfile`; Folly `v2024.05.06.00`, libcds 2.3.3, Boost 1.83, GCC 13). libcds is the closest comparison: the same algorithms, on its own hazard pointers. The numbers are from Docker on the development machine, a virtual machine on a shared host, so they are lower than the macOS tables above and vary from run to run by tens of per cent; compare rows within a table.
+
+Queue and stack, millions of elements per second:
+
+| producers + consumers | 1 + 1 | 2 + 2 | 4 + 4 |
+|---|---:|---:|---:|
+| `michael_scott_queue` | 9.6 | 5.6 | 3.6 |
+| `cds::container::MSQueue` | 4.6 | 3.8 | 2.7 |
+| `boost::lockfree::queue` | 3.6 | 2.5 | 2.3 |
+| `folly::UMPMCQueue` | 39.7 | 22.2 | 13.7 |
+| `moodycamel::ConcurrentQueue` | 13.4 | 9.0 | 7.6 |
+| `treiber_stack` | 6.0 | 4.1 | 3.8 |
+| `cds::container::TreiberStack` | 5.4 | 3.1 | 2.1 |
+| `boost::lockfree::stack` | 5.0 | 3.5 | 3.0 |
+
+Maps, 100,000 keys, millions of operations per second at 1 and 8 threads:
+
+| | 100% lookups: 1 | 8 | 90% lookups: 1 | 8 | 50% lookups: 1 | 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| `lock_free_hash_map` | 3.0 | 51.7 | 3.2 | 32.0 | 3.1 | 19.2 |
+| `folly::ConcurrentHashMap` | 4.2 | 48.6 | 4.7 | 32.8 | 4.0 | 11.5 |
+| `cds::container::SplitListMap` | 2.6 | 29.8 | 2.8 | 21.8 | 2.3 | 15.7 |
+| `boost::concurrent_flat_map` | 13.5 | 54.8 | 13.7 | 58.5 | 13.9 | 29.1 |
+| `lock_free_skip_list` | 0.8 | 9.3 | 0.9 | 7.7 | 1.0 | 5.7 |
+| `folly::ConcurrentSkipList` (a set) | 1.2 | 4.8 | 1.0 | 4.6 | 1.0 | 4.0 |
+| `cds::container::SkipListMap` | 0.6 | 5.5 | 0.6 | 5.4 | 0.6 | 3.8 |
+
+What these say:
+
+- **Against libcds,** the same algorithms: ahead in every row, from a little (the stack on one pair of threads) to twice (the queue on one pair); the maps are 1.2 to 1.7 times ahead at eight threads.
+- **Against Folly:** level on hazard pointer reads; level or ahead on the hash map; ahead on the skip list at eight threads, level or behind on one. Folly's queue is three to four times faster than any linked-node queue here, because it is a different design: elements live in segments of 256, so most operations touch no shared pointer. If an unbounded queue's throughput is what matters, use that design, or the bounded `mpmc_queue` here, which is faster still on one pair of threads (67.8 million).
+- **`boost::concurrent_flat_map` remains the fastest map on one thread,** here by four times, and on Linux it stays ahead at eight threads when there are writes. With half the operations writing, the barrier call at each scan costs this library throughput; `hand_over_batches` with a reclaimer thread is the reclamation to choose there.
+- **Not measured:** Folly's skip list is a set and takes an accessor per operation, which is how a call site that owns no thread would use it; held across operations it would do better.
 
 ### How it is tested
 
@@ -2217,6 +2255,23 @@ The policies *are* the design: `block` for a flight record that must lose nothin
 **Replay** falls out: a `journal` is just another sink, and `replayer` re-emits at the original pace, so a trainee sees an incident unfold the way the operator did. Nothing downstream can tell a replayed record from a live one — the training console *is* the production console.
 
 Honest positioning against [spdlog](https://github.com/gabime/spdlog): it is faster at formatting, far more mature, and has a battle-tested rotating-file story we do not. What this has is the fabric — one pipeline, any thread, sinks that are ordinary signal slots with lifetime tracking, and a live WebSocket sink that falls out of composition rather than a plugin API. See [`make demo-drones`](#demos) for the whole thing under load.
+
+## Interfaces twice: a concept and its virtual twin
+
+Every capability a user can implement exists in two forms. The pure virtual interface (`interfaces/`) is for a choice made at run time and held by pointer. The concept (`concepts/`) is for a plain class with no vtable, checked against the same contract at compile time. Adapters go both ways, and one conformance kit grades any implementation of either form, returning its failures as messages so any test framework can report them.
+
+| Capability | Interface | Concept (C++17 trait `is_..._v`) | Concept to interface | Interface to concept | Conformance kit |
+|---|---|---|---|---|---|
+| How bytes reach a connection | `transport_delegate` | `transport_like` | `transport_adapter<Impl>` | `delegate_transport` | `check_transport_pair`, `check_rejects_garbage` |
+| How bytes become requests | `protocol_delegate` | `protocol_delegate_like` | `protocol_adapter<Impl>` | `delegate_protocol` | `check_protocol_delegate`, `check_protocol_refuses` |
+| What a protocol may ask of its connection | `connection_host` | `connection_host_like` | `connection_host_adapter<Impl>` | `connection_host_ref` | `check_connection_host` |
+| A WebSocket extension | `ws_extension` | `ws_extension_like` | `ws_extension_adapter<Impl>` | `delegate_ws_extension` | `check_ws_extension` |
+| The event loop's clock | `loop_clock` | `loop_clock_like` | `loop_clock_adapter<Impl>` | `any_loop_clock` | `check_loop_clock` |
+| Where hazard reclamation runs | `hazard_reclamation_interface` | `hazard_reclamation_like` | `hazard_reclamation_adapter<Impl>` | `any_hazard_reclamation` | `check_hazard_reclamation` |
+
+Members the interface gives a default (a protocol's streaming calls, a clock's `set_waker`, a host's `alpn`) are optional in the concept: the adapter forwards them when the model has them and keeps the interface's default when it does not. Each header ends with `static_assert`s that the interface itself satisfies the concept, so a member changed on one side and not the other fails to compile.
+
+The shipped implementations run through the kits in the tests: the HTTP/1.1, HTTP/2 and ALPN protocols; the steady, manual and scaled clocks; the plain, OpenSSL and mbedTLS transports; and permessage-deflate, in the one binary that links zlib.
 
 ## HTTPS (TLS)
 
