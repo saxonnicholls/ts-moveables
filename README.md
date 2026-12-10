@@ -455,6 +455,39 @@ auto visit = nonblocking(pool, snicholls::overloaded{              // core's ove
 
 `make demo-eventual` shows one example of each kind of callable and each way of composing, and checks every answer and the number of calls each makes.
 
+### An example: one tree, many threads
+
+`make demo-lz-tree` builds a Lempel-Ziv tree, the phrase dictionary of LZ78: follow the branch for each byte, and where there is none, add one and go back to the root. The function that does this to a piece of text is an ordinary loop. The text is cut into fragments, the function is called on each, and the parts are merged in pairs:
+
+```cpp
+part parse(node* root, std::string_view text);   // an ordinary loop: no thread, no future
+part merge(part a, part b);
+
+auto parse_ = nonblocking(pool, parse);
+auto merge_ = nonblocking(pool, merge);
+
+std::vector<eventual<part>> parts;
+for (std::string_view fragment : fragments)
+    parts.push_back(parse_(&root, fragment));    // every fragment, into the same tree
+// ... merge_(std::move(parts[i]), std::move(parts[i + 1])), in pairs, down to one ...
+part whole = std::move(parts.front()).get();     // the one line that waits
+```
+
+Every fragment goes into the same tree, and that costs almost nothing because of where the threads are: nearly always on different branches. A thread following a branch takes no lock and writes nothing. Two threads meet only when both add a branch to the same node at the same moment; one succeeds, and the other reads what was added and carries on. On 24 MB of text (16 cores, a busy machine):
+
+| | MB/s | Threads met, of branches added |
+|---|---:|---:|
+| Plain pointers, one thread, no pool | 5 | |
+| `nonblocking`, one thread, one fragment: the same tree exactly | 5 (within 2% of plain, either way, over two runs) | 0 |
+| 2 threads, 16 fragments | 13 | 9 of 3.06 million (0.0003%) |
+| 4 threads, 32 fragments | 25 | 29 (0.0009%) |
+| 8 threads, 64 fragments | 43 | 47 (0.0015%) |
+| 16 threads, 128 fragments | 101 | 115 (0.0038%) |
+
+So sharing the tree costs nothing measurable when there is nobody to share with, and threads met about once in thirty thousand branches at sixteen threads. The speed-up is more than the number of threads on this run. The likely reason, which the demo does not prove, is that each fragment's nodes sit together in memory, so a thread's recent branches stay in its cache. The demo checks the tree and the meetings, not the speed.
+
+One caution. The phrases a fragment finds depend on what the others have already added, so this is a correct shared dictionary of the text (every phrase of every fragment, once), not the tree a single pass builds, and not a byte-exact LZ78 compressor: a decoder would need the order in which phrases were added.
+
 ### What `nonblocking` takes and gives
 
 | | |
@@ -1656,6 +1689,7 @@ Working programs, not snippets. Each builds and runs with one make target, and m
 | [tokenizer_bench](demos/tokenizer/tokenizer_bench.cpp) | `make bench-tokenizer` | byte-level BPE, the tokenizer of GPT-4 and its relatives, **token for token tiktoken's**: on GPT-4's vocabulary level with toktok, the fastest of the eleven encoders we raced, at 32 threads (1,922 MB/s) and on new text, second to it from 2 to 16 threads, and first on every measure with a vocabulary of your own. The split pattern written as code with an SSE2 fast path, a per-thread memo of short pieces, one long text cut at proved piece boundaries across [`parallel_for`](#parallel_for), on snicholls-core's merge. Checks every document against tiktoken before timing anything. C++20 (the library stays C++17); [details below](#bpe-tokenizer-demo) |
 | [collective_demo](demos/collective_demo.cpp) | `make demo-collective` | [collectives over TCP](#collectives-over-tcp-netcollectivehpp) as data-parallel training uses them: four processes connect a full mesh, broadcast rank 0's weights and run five steps of allreduce and SGD; every rank checks every sum against the sequential rank-order reference, bit for bit, and the weights stay identical everywhere. `collective_demo rank R host:port,...` runs one rank of a real job. C++20 and POSIX |
 | [eventual_demo](demos/eventual_demo.cpp) | `make demo-eventual` | [`eventual` and `nonblocking`](#eventual-and-nonblocking-concurrenteventualhpp) seven ways: three blocking functions composed in microseconds on a pool, on a `std::thread` per call and through `std::async`; a report built from three lookups that the wrapper runs side by side (194 ms where one after another is 400 ms); the same report when a lookup fails, where the functions after it are never called; a call waiting on a hundred others on a pool of one thread; and a report with 300 ms to finish and a lookup that takes 5 seconds, where the waiter is released at the deadline and the lookup sees its stop token; one example of every kind of callable; and snicholls-core's `overloaded`, `first_match` and combinators, with one sum composed six ways and the calls each makes on the pool counted. It fails if an answer is wrong, something ran that should not have, or composing took the time of the work |
+| [lz_tree_demo](demos/lz_tree_demo.cpp) | `make demo-lz-tree` | one Lempel-Ziv (LZ78) tree of 24 MB of text built by up to 16 threads at once. The function that parses a fragment is an ordinary loop; [`nonblocking`](#eventual-and-nonblocking-concurrenteventualhpp) runs it on every fragment and merges the parts in pairs. Readers take no lock; two threads meet only when both add a branch to the same node at the same moment, which was 0.0003% to 0.004% of branches. On one thread it builds exactly the plain tree, at the plain tree's speed. It fails if a tree is wrong or threads met on more than 1% of branches |
 | [hazard_pointer_demo](demos/hazard_pointer_demo.cpp) | `make demo-hazard` | [hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp) eight ways, each with its throughput: a routing table replaced 5,000 times under four readers that never block; a pipeline of two lock-free queues and a buffer pool, held in a plain struct that is built in one place and moved to where it runs; the same workload with each thread reclaiming for itself and with a dedicated reclaimer thread; a hazard pointer made on one thread and handed to another; a session table (`lock_free_hash_map`) that grows from 16 buckets to 16,384 while four threads serve requests from it; one side of an order book (`harris_michael_list`) walked in price order while levels come and go; and settings behind `moveable_atomic_unique_ptr` and `moveable_atomic_shared_ptr`, read by four threads while two replace them; and a timer queue (`lock_free_skip_list`) that four threads schedule into and cancel from while one fires whatever is due next. It fails if a reader sees a freed table, a job is lost or repeated, a session or a price level that should be there is missed, or anything retired is left unreclaimed |
 | [time_master_demo](demos/time_master_demo.cpp) | `make demo-timemaster` | a production periodic-event scheduler (TimeMaster) rebuilt on [`event_loop`](#event_loop) in ~60 lines: closures at intervals, add-while-running from any thread, cancel by id, drift-free *and* burst-free cadence asserted, teardown measured in microseconds — and the whole scheduler is a moveable value, which its Boost.Asio ancestor never was |
 

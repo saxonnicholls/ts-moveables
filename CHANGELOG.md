@@ -36,6 +36,10 @@ git tag, and `make check-version` fails if those three ever disagree.
   through `pipe`, `compose` and `then`. The README sets out what `eventual` adds over the pools, `task_group`,
   `task_graph`, the event loop and `std::future`: blocking code made asynchronous with no change to its logic.
   `make demo-eventual` is now built as C++20, for its last part.
+- **`make demo-lz-tree`**: one Lempel-Ziv (LZ78) tree built by up to 16 threads at once. The function that parses
+  a fragment is an ordinary loop, and `nonblocking` runs it on every fragment and merges the parts in pairs.
+  Readers take no lock; threads met on 0.0003% to 0.004% of the branches they added, and one fragment on one
+  thread builds exactly the plain tree at the plain tree's speed. The demo checks the tree and the meetings.
 - **`scripts/run_demo.sh` and `scripts/run_test.sh`**: a demo or a test suite by name (`run_demo.sh eventual`,
   `run_test.sh fs`), several, or `--all` with a summary; `--list`, `--help`, `--timeout`, `--keep-going`, and for
   tests `--asan`, `--tsan`, `--debug`, `--stress`. The names are read from the Makefile, and each runs under a time

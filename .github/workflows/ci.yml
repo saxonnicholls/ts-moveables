@@ -155,6 +155,11 @@ jobs:
       - name: Eventual demo
         run: make demo-eventual CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
+      # One Lempel-Ziv tree built by many threads through nonblocking(): checks the tree, and that threads met on
+      # fewer than one in a hundred of the branches they added
+      - name: Lempel-Ziv tree demo
+        run: make demo-lz-tree CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
+
       - name: Process lifecycle - signals, config, environment, health, boot gate (tests, ASan)
         run: make test-process asan-process CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
