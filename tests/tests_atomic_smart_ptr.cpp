@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -323,6 +324,86 @@ void atomic_shared_ptr_contract()
     assert(!b.compare_exchange_strong(wrong, two) && wrong == owner && !wrong.owner_before(owner) && !owner.owner_before(wrong));
 }
 
+// wait and notify, to the standard's interface alone
+template <typename Atomic>
+void atomic_shared_ptr_waits()
+{
+    auto one = std::make_shared<payload>(1);
+    auto two = std::make_shared<payload>(2);
+    Atomic a(one);
+
+    a.wait(two);                                    // already different: returns at once
+    a.wait(nullptr);
+    a.notify_one();                                 // nobody waits: nothing happens
+    a.notify_all();
+
+    // Three threads wait for it to stop being `one`
+    std::atomic<int> waiting{0}, woke{0};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 3; ++t)
+        ts.emplace_back([&] {
+            ++waiting;
+            a.wait(one);
+            assert(a.load() != one);
+            ++woke;
+        });
+    spin_until([&] { return waiting.load() == 3; });
+    // A notify without a change wakes nobody for good: they look, see `one`, and wait again
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    a.notify_all();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    assert(woke.load() == 0);
+    a.store(two);
+    a.notify_all();
+    for (auto& t : ts)
+        t.join();
+    assert(woke.load() == 3);
+
+    // The same object under other ownership counts as a change
+    std::shared_ptr<payload> alias(std::make_shared<int>(0), two.get());
+    std::atomic<bool> seen{false};
+    std::thread waiter([&] {
+        a.wait(two);
+        seen = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    assert(!seen.load());
+    a.store(alias);
+    a.notify_one();
+    waiter.join();
+    assert(seen.load());
+
+    // A handover: each side waits for the other's store, 2,000 times, and no wake-up is lost
+    Atomic turn(one);
+    std::thread ping([&] {
+        for (int i = 0; i < 2000; ++i) {
+            turn.wait(two);                         // until it is `two`'s turn no longer: that is, `one`
+            turn.store(two);
+            turn.notify_one();
+        }
+    });
+    for (int i = 0; i < 2000; ++i) {
+        turn.wait(one);
+        turn.store(one);
+        turn.notify_one();
+    }
+    ping.join();
+}
+
+void test_shared_waits()
+{
+    atomic_shared_ptr_waits<shared_atomic>();
+    shared_atomic::collect();
+    assert(payload::alive.load() == 0);
+#if defined(__cpp_lib_atomic_shared_ptr) && defined(__cpp_lib_atomic_wait)
+    atomic_shared_ptr_waits<std::atomic<std::shared_ptr<payload>>>();
+    assert(payload::alive.load() == 0);
+    pass("moveable_atomic_shared_ptr: wait and notify, no wake-up lost (the same test passes on the standard's)");
+#else
+    pass("moveable_atomic_shared_ptr: wait and notify, no wake-up lost (this standard library has none to compare)");
+#endif
+}
+
 void test_shared_contract()
 {
     atomic_shared_ptr_contract<shared_atomic>();
@@ -487,6 +568,7 @@ void run_atomic_smart_ptr_tests()
     test_unique_readers_and_writers();
     test_unique_update_loses_nothing();
     test_shared_contract();
+    test_shared_waits();
     test_shared_counts_moves_and_protect();
     test_shared_readers_and_writers();
     test_shared_compare_exchange_loses_nothing();

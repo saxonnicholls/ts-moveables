@@ -22,7 +22,8 @@
 //                                    protected_ptr: the object, safe to use for
 //                                    as long as the protected_ptr lives.
 //    moveable_atomic_shared_ptr<T>   std::atomic<std::shared_ptr<T>>'s interface
-//                                    on C++17, with a lock-free load; and
+//                                    on C++17 (wait and notify included), with a
+//                                    lock-free load; and
 //                                    protect(), which reads the object without
 //                                    touching its reference count at all.
 //
@@ -35,8 +36,11 @@
 #define ts_moveables_atomic_smart_ptr_hpp
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 #include <utility>
 
@@ -121,6 +125,47 @@ namespace snicholls
                     domain_type::retire(old);
             }
         };
+
+        // Where threads wait for an atomic smart pointer to change. The pointer itself stays one word: waiters
+        // are kept here, by the pointer's address, in a table shared by all of them. Two pointers may share a
+        // place, so a notify wakes everyone waiting there and each looks again; a wait never returns for a value
+        // that has not changed.
+        struct wait_place {
+            std::mutex mutex;
+            std::condition_variable changed;
+            std::atomic<std::size_t> waiting{0};
+        };
+        inline wait_place& wait_place_for(const void* address) noexcept
+        {
+            static wait_place places[64];
+            auto a = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(address));
+            a ^= a >> 33;
+            a *= 0xff51afd7ed558ccdull;
+            a ^= a >> 33;
+            return places[a & 63u];
+        }
+        // Blocks while still_same() holds. A thread that stores and then notifies cannot be missed: the waiter
+        // counts itself before it looks, and the notifier looks at the count after it has stored.
+        template <typename Same>
+        void wait_while(const void* address, Same&& still_same)
+        {
+            wait_place& place = wait_place_for(address);
+            std::unique_lock<std::mutex> lock(place.mutex);
+            place.waiting.fetch_add(1);
+            while (still_same())
+                place.changed.wait(lock);
+            place.waiting.fetch_sub(1);
+        }
+        inline void wake(const void* address) noexcept
+        {
+            wait_place& place = wait_place_for(address);
+            if (place.waiting.load() == 0)
+                return;                             // nobody waits: a notify costs one load
+            {
+                std::lock_guard<std::mutex> lock(place.mutex);     // so a waiter is either looking or asleep
+            }
+            place.changed.notify_all();
+        }
 
         // A pointer that owns nothing and is null after a move: what lets protected_ptr keep the rule of zero
         struct no_delete {
@@ -322,8 +367,9 @@ namespace snicholls
     // one cache line shared by every reader. protect() publishes a hazard slot instead and writes nothing
     // shared, so readers scale with their number. Use load() to keep the object, protect() to look at it.
     //
-    // Less than the standard has: wait and notify. The memory_order arguments are accepted and every operation
-    // is sequentially consistent.
+    // wait, notify_one and notify_all are the standard's. The pointer stays one word: waiters are kept in a
+    // table shared by all atomic smart pointers, and a notify with nobody waiting costs one load. The
+    // memory_order arguments are accepted and every operation is sequentially consistent.
     //
     // A replaced shared_ptr is released (its count dropped) once no reader is in the middle of loading or
     // protecting it: at the latest when the storing thread has replaced 16 more (Reclamation sets the bound),
@@ -419,6 +465,23 @@ namespace snicholls
         {
             return compare_exchange_strong(expected, std::move(desired));
         }
+
+        // Blocks until the shared_ptr held is not `old` (another object, or the same one under other
+        // ownership), as a notify_one or notify_all reports. Returns at once if it already differs. A store
+        // does not notify by itself, as the standard's does not.
+        void wait(const std::shared_ptr<T>& old, std::memory_order = std::memory_order_seq_cst) const
+        {
+            hazard_detail::wait_while(this, [&] {
+                hold_type hold{domain_type()};
+                record* current = hold.protect(cell_.held);
+                const std::shared_ptr<T> none;
+                return same(current != nullptr ? current->held : none, old);
+            });
+        }
+        // Wakes threads blocked in wait() on this pointer. notify_one wakes at least one of them; because
+        // waiters on different pointers can share a place, it may wake more, and each looks again.
+        void notify_one() const noexcept { hazard_detail::wake(this); }
+        void notify_all() const noexcept { hazard_detail::wake(this); }
 
         // The object now held, protected for as long as the result lives, with no reference taken. Lock-free,
         // and writes nothing other threads read.
