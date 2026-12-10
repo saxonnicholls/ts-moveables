@@ -60,7 +60,8 @@ git tag, and `make check-version` fails if those three ever disagree.
 - **`wait`, `notify_one` and `notify_all` on `moveable_atomic_shared_ptr`**, completing the interface of C++20's
   `std::atomic<std::shared_ptr<T>>`. The pointer stays one word: waiters are kept in a table shared by all atomic
   smart pointers, keyed by the pointer's address, and a notify with nobody waiting costs one load. One test body
-  runs against this and against the standard's where the standard library has it.
+  runs against this and against the standard's where the standard library has it, except the 2,000-round handover,
+  which is not run on libstdc++'s: there it stops on a machine with two cores (see Fixed).
 - **Concept twins for `protocol_delegate`, `connection_host`, `ws_extension` and `loop_clock`**, each with
   adapters both ways and a conformance kit, as `transport_delegate` and the hazard reclamation already had:
   - `concepts/protocol_delegate.hpp`: `protocol_delegate_like` and `connection_host_like` (and the C++17 traits),
@@ -97,6 +98,13 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ### Fixed
 
+- **The unit tests no longer stop on Linux machines with two cores.** The wait and notify test ran a 2,000-round
+  handover on libstdc++'s `std::atomic<std::shared_ptr>` as the comparison, and that half stopped on two cores
+  with GCC 13 and with clang on libstdc++ 13 (six runs of six; none on sixteen cores). `moveable_atomic_shared_ptr`
+  passes the same handover on both. CI's Linux runners have few cores, so every Linux job since the test was added
+  ran until its six-hour limit. The handover is now compared only where the standard library is not libstdc++.
+- **`demo-eventual` no longer judges by the clock** whether three lookups ran side by side: it counts how many are
+  inside their functions at once and requires three. A slow CI runner failed the timing bound.
 - **`eventual`: a pool thread could enter an executor that had just been destroyed.** A waiter can run a call
   itself; when it did so before the thread handing that call to the executor had got there, the caller could have
   the answer, and destroy the executor, with that thread still on its way in. A call is now handed to its executor

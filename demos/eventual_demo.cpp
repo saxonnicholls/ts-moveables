@@ -162,9 +162,25 @@ struct outcome {
 
 std::atomic<int> formats{0};
 
+// How many lookups are inside their functions at this moment, and the most there have been at once. This is what
+// shows that they ran side by side: a busy machine can make any of them late, so the clock cannot.
+std::atomic<int> looking{0};
+std::atomic<int> most_looking{0};
+struct lookup {
+    lookup()
+    {
+        const int now = ++looking;
+        int most = most_looking.load();
+        while (most < now && !most_looking.compare_exchange_weak(most, now)) {
+        }
+    }
+    ~lookup() { --looking; }
+};
+
 // Each blocks, as a database or a remote service would
 outcome<std::string, std::string> find_customer(int id)
 {
+    lookup here;
     std::this_thread::sleep_for(120ms);
     if (id <= 0)
         return outcome<std::string, std::string>::err("no customer " + std::to_string(id));
@@ -172,11 +188,13 @@ outcome<std::string, std::string> find_customer(int id)
 }
 outcome<int, std::string> count_orders(int id)
 {
+    lookup here;
     std::this_thread::sleep_for(150ms);
     return outcome<int, std::string>::ok(id * 3);
 }
 outcome<double, std::string> balance(int id)
 {
+    lookup here;
     std::this_thread::sleep_for(90ms);
     return outcome<double, std::string>::ok(id * 10.5);
 }
@@ -214,18 +232,20 @@ void reports()
 
     {
         formats = 0;
+        most_looking = 0;
         const auto t0 = clock_type::now();
         auto [report, sent] = report_for(7);
         const double composed = ms_since(t0);
         const auto& bytes = sent.get();             // an outcome<std::size_t, std::string>
         const double took = ms_since(t0);
         std::printf("2. a report from three lookups (120, 150 and 90 ms) and a 40 ms send: composed in %.3f ms, done in %.0f ms\n"
-                    "   (one after another it is 400 ms; the lookups share nothing, so they ran side by side)\n"
+                    "   (one after another it is 400 ms; the lookups share nothing, so they ran side by side: %d at once)\n"
                     "   \"%s\", %zu bytes sent\n",
-                    composed, took, report.get().unwrap_unchecked().c_str(), bytes.unwrap_unchecked());
+                    composed, took, most_looking.load(), report.get().unwrap_unchecked().c_str(), bytes.unwrap_unchecked());
         expect(bytes.is_ok() && report.get().unwrap_unchecked() == "customer-7: 21 orders, 73.50 owed", "the report is wrong");
         expect(composed < 100.0, "composing the report took as long as the lookups");
-        expect(took >= 185.0 && took < 380.0, "the lookups did not run side by side");
+        expect(most_looking.load() == 3, "the lookups did not run side by side");
+        expect(took >= 185.0, "the report was ready before its slowest lookup and its send could have finished");
         expect(formats.load() == 1, "the report was not formatted exactly once");
     }
     {

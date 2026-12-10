@@ -796,7 +796,7 @@ auto view = shared.protect();                  // or look without taking a refer
 
 | | `moveable_atomic_unique_ptr<T, D>` | `moveable_atomic_shared_ptr<T>` |
 |---|---|---|
-| **Standard equivalent** | none | C++20 `std::atomic<std::shared_ptr<T>>`, all of it: `load`, `store`, `exchange`, `compare_exchange_weak` and `_strong`, `wait`, `notify_one`, `notify_all`, conversion, assignment. The same test bodies run against both |
+| **Standard equivalent** | none | C++20 `std::atomic<std::shared_ptr<T>>`, all of it: `load`, `store`, `exchange`, `compare_exchange_weak` and `_strong`, `wait`, `notify_one`, `notify_all`, conversion, assignment. The same test bodies run against both, except the wait and notify handover, which libstdc++'s does not complete on two cores |
 | **A reader gets** | `load()`: a `protected_ptr<T>`, which keeps that one object alive while it lives. It moves, to another thread too, and may outlive the atomic pointer | `load()`: a `shared_ptr` of its own. `protect()`: a `protected_ptr<T>`, with no reference count touched |
 | **A reader costs** | one published hazard slot; nothing other threads read is written | `load()` writes the reference count, a line every reader shares. `protect()` costs what the unique pointer's `load()` does |
 | **A writer** | `store`, `emplace`, `reset`, `compare_exchange(expected_view, desired)`, `update(f)` | `store`, `exchange`, `compare_exchange` |
