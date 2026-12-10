@@ -48,11 +48,22 @@
 //      is not called and the error is passed on, in a result of what the function would have returned. Chains
 //      of functions that know nothing about results short-circuit as SNICHOLLS_TRY would.
 //
+//  Catching and cleaning up, for calls that have not happened yet. A try block has been left long before a call
+//  runs, and a destructor runs when the scope is left, not when the chain has settled; so:
+//
+//      auto report = format_(find_(id))
+//                        .on_error(pool, [](const not_found&) { return std::string("nobody"); },   // catch
+//                                        [](const std::exception&) -> std::string { throw; })      // rethrow
+//                        .finally(pool, [&] { connection.close(); });                              // always, once
+//
+//  or the three as one wrapped function: attempt(pool, body).on_error(...).finally(...).
+//
 //  Order is only what the data says. Two calls that share no argument may run in either order. Where one must
 //  follow another for its side effect, pass the first's eventual<void> to the second: it is waited for and
 //  then dropped from the arguments.
 //
-//  C++17. No dependency on snicholls-core: a result is recognised by its members.
+//  C++17. No dependency on snicholls-core: a result is recognised by its members. (nonblocking_overloaded is the
+//  exception: it is there only where core's overloaded.hpp can be included, as C++20.)
 //
 
 #ifndef ts_moveables_eventual_hpp
@@ -87,6 +98,13 @@
 
 #include "../event/clock.hpp"
 
+#if __cplusplus >= 202002L && defined(__has_include)
+#if __has_include(<snicholls/core/overloaded.hpp>)
+#include <snicholls/core/overloaded.hpp>
+#define TS_MOVEABLES_EVENTUAL_HAS_OVERLOADED 1
+#endif
+#endif
+
 namespace snicholls
 {
     template <typename T>
@@ -97,6 +115,8 @@ namespace snicholls
     class nonblocking_function;
     template <typename Executor>
     class eventual_scope;
+    template <typename Executor, typename Body, typename Handlers, typename Finally>
+    class attempt_function;
 
     namespace eventual_detail
     {
@@ -119,6 +139,7 @@ namespace snicholls
             std::atomic<int> phase{pending};
             std::atomic<std::size_t> outstanding{1};        // arguments not yet arrived, and one for the call itself
             std::exception_ptr error;                       // written before phase becomes done, read only after
+            bool takes_failures = false;                    // on_error and finally: made even if what it takes failed
             std::function<void()> work;                     // the call: taken by whoever claims it
             std::function<void()> launch;                   // hands the call to its executor
             std::vector<std::shared_ptr<state_base>> needs; // the eventuals it takes: emptied when it finishes
@@ -172,11 +193,12 @@ namespace snicholls
                 {
                     // Under the lock: a scope may be giving this call up at this moment, which empties `needs`
                     std::lock_guard<std::mutex> lock(mutex);
-                    for (const auto& need : needs)
-                        if (need->error != nullptr) {
-                            failed = need->error;
-                            break;
-                        }
+                    if (!takes_failures)
+                        for (const auto& need : needs)
+                            if (need->error != nullptr) {
+                                failed = need->error;
+                                break;
+                            }
                     int expected = pending;
                     if (!phase.compare_exchange_strong(expected, failed != nullptr ? running : launching,
                                                        std::memory_order_acq_rel))
@@ -765,6 +787,148 @@ namespace snicholls
         };
     } // namespace eventual_detail
 
+    namespace eventual_detail
+    {
+        // ---- handlers, as on_error tries them -----------------------------------------------------------------
+
+        // The type a handler catches: the one parameter of a function, or of a class's one operator(). void
+        // for anything else (an overload set, a generic lambda), which cannot be asked.
+        template <typename M>
+        struct member_catches {
+            using type = void;
+        };
+        template <typename C, typename R, typename P>
+        struct member_catches<R (C::*)(P)> {
+            using type = std::decay_t<P>;
+        };
+        template <typename C, typename R, typename P>
+        struct member_catches<R (C::*)(P) const> {
+            using type = std::decay_t<P>;
+        };
+        template <typename C, typename R, typename P>
+        struct member_catches<R (C::*)(P) noexcept> {
+            using type = std::decay_t<P>;
+        };
+        template <typename C, typename R, typename P>
+        struct member_catches<R (C::*)(P) const noexcept> {
+            using type = std::decay_t<P>;
+        };
+        template <typename H, typename = void>
+        struct catches {
+            using type = void;
+        };
+        template <typename R, typename P>
+        struct catches<R (*)(P), void> {
+            using type = std::decay_t<P>;
+        };
+        template <typename R, typename P>
+        struct catches<R (*)(P) noexcept, void> {
+            using type = std::decay_t<P>;
+        };
+        template <typename H>
+        struct catches<H, std::void_t<decltype(&H::operator())>> : member_catches<decltype(&H::operator())> {};
+
+        // What a handler does about an exception: takes any (given nothing, or the exception_ptr), takes one
+        // type and what derives from it, or takes none (it is there for a result's error)
+        enum class handles { anything, anything_given, one_type, no_exception };
+        template <typename H>
+        inline constexpr handles handles_v =
+            std::is_invocable_v<H&> ? handles::anything
+            : std::is_invocable_v<H&, const std::exception_ptr&> ? handles::anything_given
+            : !std::is_void_v<typename catches<H>::type> ? handles::one_type
+            : handles::no_exception;
+
+        // Calls the handler, and what it returns is the value to carry on with
+        template <typename T, typename H, typename... A>
+        void recover(std::optional<stored<T>>& out, H& h, A&&... a)
+        {
+            if constexpr (std::is_void_v<T>) {
+                std::invoke(h, std::forward<A>(a)...);
+                out.emplace();
+            } else {
+                static_assert(std::is_convertible_v<std::invoke_result_t<H&, A...>, T>,
+                              "an on_error handler returns the value to carry on with (or throws): its return "
+                              "type must convert to the eventual's");
+                out.emplace(std::invoke(h, std::forward<A>(a)...));
+            }
+        }
+
+        // Tries the handlers in order, as catch clauses are tried. True if one took it: `out` then has its
+        // value. A handler is called inside the catch, so a bare `throw;` in it passes the original on, and
+        // whatever it throws leaves here.
+        template <typename T>
+        bool caught(std::optional<stored<T>>&, const std::exception_ptr&)
+        {
+            return false;
+        }
+        template <typename T, typename H, typename... Rest>
+        bool caught(std::optional<stored<T>>& out, const std::exception_ptr& e, H& h, Rest&... rest)
+        {
+            if constexpr (handles_v<H> == handles::anything) {
+                try {
+                    std::rethrow_exception(e);
+                } catch (...) {
+                    recover<T>(out, h);
+                }
+                return true;
+            } else if constexpr (handles_v<H> == handles::anything_given) {
+                try {
+                    std::rethrow_exception(e);
+                } catch (...) {
+                    recover<T>(out, h, e);
+                }
+                return true;
+            } else if constexpr (handles_v<H> == handles::one_type) {
+                bool mine = false;
+                try {
+                    std::rethrow_exception(e);
+                } catch (typename catches<H>::type& x) {
+                    recover<T>(out, h, x);
+                    mine = true;
+                } catch (...) {
+                    // not this handler's
+                }
+                return mine || caught<T>(out, e, rest...);
+            } else {
+                return caught<T>(out, e, rest...);
+            }
+        }
+
+        // The same for a result that holds an error: the first handler that takes its error, or takes nothing
+        template <typename T, typename = void>
+        struct has_error : std::false_type {};
+        template <typename T>
+        struct has_error<T, std::void_t<decltype(std::declval<const T&>().unwrap_err_unchecked())>>
+            : std::bool_constant<is_result_like_v<T>> {};
+
+        template <typename T>
+        bool holds_error(const stored<T>& value)
+        {
+            if constexpr (has_error<stored<T>>::value)
+                return !value.is_ok();
+            else
+                return (void)value, false;
+        }
+        template <typename T>
+        bool mended(std::optional<stored<T>>&, const stored<T>&)
+        {
+            return false;
+        }
+        template <typename T, typename H, typename... Rest>
+        bool mended(std::optional<stored<T>>& out, const stored<T>& r, H& h, Rest&... rest)
+        {
+            if constexpr (std::is_invocable_v<H&, decltype(r.unwrap_err_unchecked())>) {
+                recover<T>(out, h, r.unwrap_err_unchecked());
+                return true;
+            } else if constexpr (std::is_invocable_v<H&>) {
+                recover<T>(out, h);
+                return true;
+            } else {
+                return mended<T>(out, r, rest...);
+            }
+        }
+    } // namespace eventual_detail
+
     // A value that will exist: what a nonblocking function returns.
     //
     // A handle: copies share the one value, as copies of a shared_ptr do, and it moves and copies freely between
@@ -854,6 +1018,27 @@ namespace snicholls
         // f(value) on the executor once the value is there: nonblocking(executor, f)(*this)
         template <typename Executor, typename F>
         auto then(Executor& executor, F&& f) const;
+
+        // catch, for a call that has not happened yet. Gives an eventual of the same type:
+        //   - the value, untouched, if there was no failure: no handler is called and nothing goes to the executor;
+        //   - what a handler returned, if this failed with an exception and a handler takes it. Handlers are
+        //     tried in order, as catch clauses are. One that takes an exception type is called for that type and
+        //     what derives from it; one that takes nothing, or a std::exception_ptr, is called for anything. The
+        //     handler runs on the executor;
+        //   - the same failure, if no handler takes it;
+        //   - whatever a handler threw. A bare `throw;` in a handler passes the original on.
+        // For an eventual of a result holding an error, the first handler that takes the error (an overloaded of
+        // them, typically) or takes nothing is called with it, and returns the result to carry on with.
+        // A cancelled or timed-out call fails with eventual_cancelled: catch that to handle it, or do not.
+        template <typename Executor, typename... Handlers>
+        eventual on_error(Executor& executor, Handlers&&... handlers) const;
+
+        // finally, for a call that has not happened yet. f runs on the executor, exactly once, when this has
+        // settled: with a value, with a failure, given up by a cancelled scope or by a deadline. f takes
+        // nothing, or this eventual (settled: ready() is true; failed(), try_get() and get() say how it ended).
+        // Then the same value or failure carries on; if f throws, that replaces it.
+        template <typename Executor, typename F>
+        eventual finally(Executor& executor, F&& f) const;
 
     private:
         template <typename>
@@ -1075,6 +1260,185 @@ namespace snicholls
     {
         return nonblocking(executor, std::forward<F>(f))(*this);
     }
+
+    template <typename T>
+    template <typename Executor, typename... Handlers>
+    eventual<T> eventual<T>::on_error(Executor& executor, Handlers&&... handlers) const
+    {
+        namespace d = eventual_detail;
+        static_assert(sizeof...(Handlers) > 0, "on_error needs at least one handler");
+        static_assert(std::is_copy_constructible_v<d::stored<T>>,
+                      "on_error passes the value on, so the value must be copyable");
+        static_assert(((d::handles_v<std::decay_t<Handlers>> != d::handles::no_exception ||
+                        d::has_error<d::stored<T>>::value) && ...),
+                      "an on_error handler must take nothing, a std::exception_ptr, or one type of exception; an "
+                      "overload set can only handle a result's error");
+
+        auto in = state_;
+        auto held = std::make_shared<std::tuple<std::decay_t<Handlers>...>>(std::forward<Handlers>(handlers)...);
+        auto state = std::make_shared<d::shared_state<T>>();
+        state->takes_failures = true;
+        state->needs.push_back(in);
+
+        d::shared_state<T>* self = state.get();
+        state->work = [self, in, held]() mutable {
+            try {
+                if (in->error != nullptr) {
+                    const bool mine = std::apply(
+                        [&](auto&... h) { return d::caught<T>(self->value, in->error, h...); }, *held);
+                    if (!mine)
+                        self->error = in->error;
+                } else {
+                    bool mine = false;
+                    if constexpr (d::has_error<d::stored<T>>::value)
+                        if (d::holds_error<T>(*in->value))
+                            mine = std::apply(
+                                [&](auto&... h) { return d::mended<T>(self->value, *in->value, h...); }, *held);
+                    if (!mine)
+                        self->value.emplace(*in->value);
+                }
+            } catch (...) {
+                self->value.reset();
+                self->error = std::current_exception();
+            }
+            held.reset();                           // the handlers, and what they captured, go before anyone is told
+            in.reset();
+            self->finish();
+        };
+        Executor* target = &executor;
+        state->launch = [target, state, in] {
+            if (in->error != nullptr || d::holds_error<T>(*in->value))
+                target->submit([state] { state->run_if_ready(); });
+            else
+                state->run_if_ready();              // a value passes through where it arrived
+        };
+
+        state->outstanding.store(2, std::memory_order_release);
+        in->on_done([state] { state->arrived(); });
+        state->arrived();
+
+        eventual out;
+        out.state_ = std::move(state);
+        return out;
+    }
+
+    template <typename T>
+    template <typename Executor, typename F>
+    eventual<T> eventual<T>::finally(Executor& executor, F&& f) const
+    {
+        namespace d = eventual_detail;
+        using function = std::decay_t<F>;
+        static_assert(std::is_invocable_v<function&, const eventual&> || std::is_invocable_v<function&>,
+                      "finally's function takes nothing, or the settled eventual");
+        static_assert(std::is_copy_constructible_v<d::stored<T>>,
+                      "finally passes the value on, so the value must be copyable");
+
+        auto held = std::make_shared<function>(std::forward<F>(f));
+        auto state = std::make_shared<d::shared_state<T>>();
+        state->takes_failures = true;
+        state->needs.push_back(state_);
+
+        d::shared_state<T>* self = state.get();
+        state->work = [self, settled = *this, held]() mutable {
+            try {
+                if constexpr (std::is_invocable_v<function&, const eventual&>)
+                    std::invoke(*held, std::as_const(settled));
+                else
+                    std::invoke(*held);
+                if (settled.state_->error != nullptr)
+                    self->error = settled.state_->error;
+                else
+                    self->value.emplace(*settled.state_->value);
+            } catch (...) {
+                self->value.reset();
+                self->error = std::current_exception();
+            }
+            held.reset();
+            settled = eventual();
+            self->finish();
+        };
+        Executor* target = &executor;
+        state->launch = [target, state] { target->submit([state] { state->run_if_ready(); }); };
+
+        state->outstanding.store(2, std::memory_order_release);
+        state_->on_done([state] { state->arrived(); });
+        state->arrived();
+
+        eventual out;
+        out.state_ = std::move(state);
+        return out;
+    }
+
+    // try, catch and finally as one wrapped function: attempt(executor, body).on_error(handlers...).finally(f).
+    //
+    //   auto fetch_ = attempt(pool, fetch_page)
+    //                     .on_error([](const timed_out&) { return page::empty(); },
+    //                               [](const std::exception&) -> page { throw; })
+    //                     .finally([&] { --in_flight; });
+    //   auto page = fetch_(url);                         // an eventual<page>, at once
+    //
+    // Called as a nonblocking function is, with plain values or eventuals. The body runs; if it, or anything it
+    // was given, failed, the handlers are tried as eventual::on_error tries them; then the finally function runs,
+    // whatever happened, as eventual::finally runs it. on_error may be given more than once (the handlers add
+    // up, in order); the handlers always come before the finally function. Each function is held by its own
+    // type: nothing is type-erased, and what is not given costs nothing.
+    template <typename Executor, typename Body, typename Handlers = std::tuple<>, typename Finally = eventual_detail::unit>
+    class attempt_function {
+    public:
+        attempt_function(Executor& executor, Body body, Handlers handlers = Handlers(), Finally last = Finally())
+            : executor_(&executor), body_(std::move(body)), handlers_(std::move(handlers)), finally_(std::move(last))
+        {
+        }
+
+        template <typename... H>
+        auto on_error(H&&... h) const
+        {
+            auto all = std::tuple_cat(handlers_, std::tuple<std::decay_t<H>...>(std::forward<H>(h)...));
+            return attempt_function<Executor, Body, decltype(all), Finally>(*executor_, body_, std::move(all), finally_);
+        }
+
+        template <typename F>
+        auto finally(F&& f) const
+        {
+            static_assert(std::is_same_v<Finally, eventual_detail::unit>, "an attempt has one finally function");
+            return attempt_function<Executor, Body, Handlers, std::decay_t<F>>(*executor_, body_, handlers_,
+                                                                              std::forward<F>(f));
+        }
+
+        template <typename... Args>
+        auto operator()(Args&&... args) const
+        {
+            auto made = nonblocking(*executor_, body_)(std::forward<Args>(args)...);
+            if constexpr (std::tuple_size_v<Handlers> != 0)
+                made = std::apply([&](const auto&... h) { return made.on_error(*executor_, h...); }, handlers_);
+            if constexpr (!std::is_same_v<Finally, eventual_detail::unit>)
+                made = made.finally(*executor_, finally_);
+            return made;
+        }
+
+    private:
+        Executor* executor_;
+        Body body_;
+        Handlers handlers_;
+        Finally finally_;
+    };
+
+    template <typename Executor, typename Body>
+    attempt_function<Executor, std::decay_t<Body>> attempt(Executor& executor, Body&& body)
+    {
+        return attempt_function<Executor, std::decay_t<Body>>(executor, std::forward<Body>(body));
+    }
+
+#if defined(TS_MOVEABLES_EVENTUAL_HAS_OVERLOADED)
+    // Several functions as one wrapped function, chosen by the arguments' types when it is called:
+    // nonblocking(executor, overloaded{f, g, h}), spelled once. Where snicholls-core is on the include path, as
+    // C++20.
+    template <typename Executor, typename... F>
+    auto nonblocking_overloaded(Executor& executor, F&&... f)
+    {
+        return nonblocking(executor, overloaded{std::forward<F>(f)...});
+    }
+#endif
 
     // A std::future as an eventual. A future cannot say when it is ready, so this costs the executor one
     // blocked call until it is: use it at the edge, to bring another library's future in.

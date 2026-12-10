@@ -11,6 +11,24 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ### Added
 
+- **`on_error`, `finally` and `attempt`: try, catch and finally for calls that have not happened yet**
+  (`concurrent/eventual.hpp`). A `try` block is left before a wrapped call runs, and a destructor runs when the
+  scope is left, not when the chain settles; these are attached now and run later.
+  - **`eventual<T>::on_error(executor, handlers...)`:** the handlers are tried in order, as `catch` clauses are,
+    by the type each takes (one type and what derives from it; nothing or a `std::exception_ptr` for anything). A
+    handler returns the value to carry on with, throws something else, or passes the original on with a bare
+    `throw;`. A result holding an error is handled the same way, by a handler that takes its error. A value passes
+    through without a call on the executor.
+  - **`eventual<T>::finally(executor, f)`:** `f` runs exactly once when the eventual has settled, with a value, a
+    failure, or given up by a cancelled scope or a deadline, and may take the settled eventual to see which. What
+    it throws replaces what was there.
+  - **`attempt(executor, body).on_error(...).finally(...)`:** the three as one wrapped function, each part held by
+    its own type.
+  - **`nonblocking_overloaded(executor, f, g, h)`:** `nonblocking(executor, overloaded{f, g, h})` spelled once;
+    where snicholls-core is on the include path, as C++20.
+  - 6 tests (and one more as C++20); `make demo-try-catch-finally` (in CI): every kind of failure and the handler
+    it reaches, a three-step transfer cleaned up from any state, nesting, a deadline caught, results, and 3,000
+    calls each cleaned up once; and an eighth section in `make demo-eventual`.
 - **`eventual<T>` and `nonblocking(executor, f)`** (`concurrent/eventual.hpp`, C++17, in the single header): write
   blocking functions and call them without blocking. A wrapped function takes plain values or eventuals and returns
   an `eventual` at once; the call goes to the executor only when its eventual arguments have arrived, by

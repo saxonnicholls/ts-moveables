@@ -38,10 +38,12 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "concurrent/eventual.hpp"
 #include "concurrent/thread_pool.hpp"
@@ -490,6 +492,140 @@ void with_core_functional()
 
 } // namespace
 
+// ---- 8. try, catch and finally, for calls that have not happened yet -------------------------------------------
+
+struct no_such_account : std::runtime_error {
+    no_such_account() : std::runtime_error("no such account") {}
+};
+struct ledger_down : std::runtime_error {
+    ledger_down() : std::runtime_error("the ledger is down") {}
+};
+
+std::atomic<int> connections{0};                    // open now
+std::atomic<int> connections_opened{0};
+
+// Legacy blocking code: it opens a connection and may throw half way, leaving it open
+int balance_of(int account)
+{
+    ++connections;
+    ++connections_opened;
+    std::this_thread::sleep_for(20ms);
+    if (account == 0)
+        throw no_such_account();
+    if (account < 0)
+        throw ledger_down();
+    return account * 100;
+}
+void close_connection() { --connections; }
+
+const char* how_it_ended(const eventual<int>& e)
+{
+    try {
+        e.get();
+        return "a value";
+    } catch (const no_such_account&) {
+        return "no_such_account";
+    } catch (const ledger_down&) {
+        return "ledger_down";
+    } catch (const std::exception&) {
+        return "another exception";
+    }
+}
+
+void catch_and_finally()
+{
+    std::printf("\n8. try, catch and finally, for calls that have not happened yet\n");
+    work_stealing_task_pool pool(8);
+    auto balance_ = nonblocking(pool, balance_of);
+
+    // The language's own try cannot help: the block is left before the call has run
+    bool caught_here = false;
+    eventual<int> later;
+    try {
+        later = balance_(0);
+    } catch (const no_such_account&) {
+        caught_here = true;
+    }
+    later.wait();
+    close_connection();
+    std::printf("   a try block around the call:        caught there: %s; the failure is in the eventual: %s\n",
+                caught_here ? "yes" : "no", later.failed() ? "yes" : "no");
+    expect(!caught_here && later.failed(), "a try block caught what had not happened yet");
+
+    // on_error is the catch, finally is the finally: both are attached now and run later
+    auto guarded = [&](int account) {
+        return balance_(account)
+            .on_error(pool, [](const no_such_account&) { return 0; })      // catch one type: recover with 0
+            .finally(pool, close_connection);                              // always, once
+    };
+    auto found = guarded(7), missing = guarded(0), down = guarded(-1);
+    std::printf("   on_error and finally:               account 7: %s (%d); account 0: %s (%d); ledger down: %s\n",
+                how_it_ended(found), found.get(), how_it_ended(missing), missing.get(), how_it_ended(down));
+    expect(found.get() == 700 && missing.get() == 0, "on_error did not recover");
+    expect(std::string(how_it_ended(down)) == "ledger_down", "a failure no handler takes did not pass on");
+    expect(connections.load() == 0, "a connection was left open");
+
+    // throw and rethrow: a handler may replace the failure, or pass the original on with a bare `throw;`
+    auto replaced = balance_(0)
+                        .on_error(pool, [](const no_such_account&) -> int { throw ledger_down(); })
+                        .finally(pool, close_connection);
+    auto rethrown = balance_(0)
+                        .on_error(pool, [](const std::exception&) -> int { throw; })
+                        .finally(pool, close_connection);
+    std::printf("   throw in a handler:                 no_such_account became %s\n", how_it_ended(replaced));
+    std::printf("   a bare `throw;` in a handler:       caught as std::exception, passed on as %s\n", how_it_ended(rethrown));
+    expect(std::string(how_it_ended(replaced)) == "ledger_down", "throw did not replace the failure");
+    expect(std::string(how_it_ended(rethrown)) == "no_such_account", "rethrow did not keep the original");
+
+    // finally sees how it ended, and runs after a cancellation too
+    {
+        eventual_scope<work_stealing_task_pool> scope(pool);
+        eventual_source<int> account;               // an account number that never comes
+        std::atomic<int> cleaned{0};
+        auto never_made = scope.nonblocking(balance_of)(account.eventual())
+                              .finally(pool, [&](const eventual<int>& settled) { cleaned += settled.failed() ? 1 : 100; });
+        scope.cancel();
+        never_made.wait();
+        std::printf("   a cancelled scope:                  the call was never made; finally ran %d time, seeing the failure\n",
+                    cleaned.load());
+        expect(cleaned.load() == 1, "finally did not run once after a cancellation");
+    }
+
+    // attempt: the three as one wrapped function. Forty at once, a third failing each way.
+    const int opened_before = connections_opened.load();
+    auto balance_safely = attempt(pool, balance_of)
+                              .on_error([](const no_such_account&) { return 0; },
+                                        [](const ledger_down&) { return -1; })
+                              .finally(close_connection);
+    auto add_ = nonblocking(pool, [](int a, int b) { return a + b; });
+    const auto t0 = clock_type::now();
+    std::vector<eventual<int>> all;
+    for (int i = 0; i < 39; ++i)
+        all.push_back(balance_safely(i % 3 - 1));   // -1: ledger down; 0: no such account; 1: 100
+    const double composed = ms_since(t0);
+    eventual<int> total = eventual<int>::made(0);
+    for (auto& e : all)
+        total = add_(total, e);                     // still nothing has been waited for
+    const int sum = total.get();
+    std::printf("   attempt(...).on_error(...).finally(...): 39 calls composed in %.2f ms, answered in %.0f ms;\n"
+                "                                       total %d (13 x 100, 13 x 0, 13 x -1); connections opened %d, left open %d\n",
+                composed, ms_since(t0), sum, connections_opened.load() - opened_before, connections.load());
+    expect(sum == 13 * 100 - 13, "attempt gave the wrong total");
+    expect(connections.load() == 0, "attempt left a connection open");
+
+#if defined(EVENTUAL_DEMO_CORE_FUNCTIONAL)
+    // nonblocking_overloaded: an overload set, wrapped in one line
+    auto describe_ = nonblocking_overloaded(
+        pool, [](int cents) { return "a balance of " + std::to_string(cents); },
+        [](const std::string& name) { return "an account called " + name; });
+    auto name_ = nonblocking(pool, [] { return std::string("savings"); });
+    const std::string by_int = describe_(balance_safely(3)), by_string = describe_(name_());
+    std::printf("   nonblocking_overloaded:             given an eventual<int>: \"%s\"; an eventual<string>: \"%s\"\n",
+                by_int.c_str(), by_string.c_str());
+    expect(by_int == "a balance of 300" && by_string == "an account called savings", "nonblocking_overloaded chose wrongly");
+#endif
+}
+
 int main()
 {
     the_idea();
@@ -498,6 +634,7 @@ int main()
     a_deadline();
     any_callable();
     with_core_functional();
+    catch_and_finally();
     if (failures != 0) {
         std::printf("\n%d check(s) failed\n", failures);
         return 1;

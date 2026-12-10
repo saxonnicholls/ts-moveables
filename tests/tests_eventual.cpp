@@ -790,6 +790,357 @@ void test_cancel_under_load()
 
 } // namespace
 
+// ---- catch and finally ------------------------------------------------------------------------------------------
+
+struct not_found : std::runtime_error {
+    not_found() : std::runtime_error("not found") {}
+};
+struct too_slow : std::runtime_error {
+    too_slow() : std::runtime_error("too slow") {}
+};
+
+// Runs each call where it is submitted, and counts them
+struct counting_inline {
+    std::atomic<int> submitted{0};
+    template <typename F>
+    void submit(F&& f)
+    {
+        ++submitted;
+        std::forward<F>(f)();
+    }
+};
+
+int fallback_for_anything() { return -3; }
+
+void test_on_error_catches_as_catch_does()
+{
+    work_stealing_task_pool pool(3);
+    auto find = nonblocking(pool, [](int id) -> int {
+        if (id == 0)
+            throw not_found();
+        if (id < 0)
+            throw too_slow();
+        if (id == 99)
+            throw 99;                               // not a std::exception at all
+        return id * 10;
+    });
+
+    // The handlers are tried in order; the first whose type fits is the one called
+    std::atomic<int> first{0}, second{0}, third{0};
+    auto guarded = [&](int id) {
+        return find(id).on_error(
+            pool,
+            [&](const not_found&) { ++first; return -1; },
+            [&](const std::runtime_error&) { ++second; return -2; },
+            [&](std::exception_ptr) { ++third; return -3; });
+    };
+    assert(guarded(4).get() == 40 && first + second + third == 0);      // a value: no handler is called
+    assert(guarded(0).get() == -1 && first == 1 && second == 0);        // its own type
+    assert(guarded(-1).get() == -2 && first == 1 && second == 1);       // a base of what was thrown
+    assert(guarded(99).get() == -3 && third == 1);                      // anything
+    assert(first == 1 && second == 1 && third == 1);
+
+    // No handler fits: the same failure passes on
+    auto unhandled = find(-1).on_error(pool, [](const not_found&) { return 0; });
+    try {
+        unhandled.get();
+        assert(false);
+    } catch (const too_slow&) {
+    }
+
+    // A handler that takes nothing, and a plain function, take anything
+    assert(find(0).on_error(pool, [] { return 7; }).get() == 7);
+    assert(find(99).on_error(pool, fallback_for_anything).get() == -3);
+
+    // throw: the handler replaces the failure. rethrow: a bare `throw;` passes the original on.
+    auto replaced = find(0).on_error(pool, [](const not_found&) -> int { throw too_slow(); });
+    auto passed_on = find(0).on_error(pool, [](const std::exception&) -> int { throw; });
+    try {
+        replaced.get();
+        assert(false);
+    } catch (const too_slow&) {
+    }
+    try {
+        passed_on.get();
+        assert(false);
+    } catch (const not_found&) {                    // still the type it was thrown as
+    }
+
+    // What a handler throws is not offered to the handlers after it
+    std::atomic<int> later{0};
+    auto once = find(0).on_error(pool, [](const not_found&) -> int { throw too_slow(); },
+                                 [&](const too_slow&) { ++later; return 0; });
+    assert((once.wait(), once.failed()) && later == 0);
+
+    // A failure further up the chain arrives here too, and what follows a recovery carries on
+    auto twice = nonblocking(pool, [](int x) { return x * 2; });
+    assert(twice(twice(find(0))).on_error(pool, [](const not_found&) { return 5; }).get() == 5);
+    assert(twice(find(0).on_error(pool, [](const not_found&) { return 5; })).get() == 10);
+
+    // eventual<void>
+    std::atomic<int> cleaned{0};
+    auto act = nonblocking(pool, [](bool fail) {
+        if (fail)
+            throw not_found();
+    });
+    act(true).on_error(pool, [&](const not_found&) { ++cleaned; }).get();
+    act(false).on_error(pool, [&](const not_found&) { ++cleaned; }).get();
+    assert(cleaned == 1);
+
+    pass("eventual: on_error tries its handlers in order as catch does; a handler recovers, throws, or rethrows");
+}
+
+void test_on_error_costs_a_value_nothing()
+{
+    // A value passes through where it arrived: the executor is not asked. A failure goes to it once.
+    counting_inline exec;
+    auto f = nonblocking(exec, [](int x) -> int {
+        if (x < 0)
+            throw not_found();
+        return x;
+    });
+    auto good = f(1);
+    assert(exec.submitted == 1);
+    auto still_good = good.on_error(exec, [](const not_found&) { return 0; });
+    assert(still_good.get() == 1 && exec.submitted == 1);
+    auto bad = f(-1);
+    assert(exec.submitted == 2);
+    auto mended = bad.on_error(exec, [](const not_found&) { return 0; });
+    assert(mended.get() == 0 && exec.submitted == 3);
+
+    // Attached before the value exists, on a source
+    eventual_source<int> later;
+    auto waiting = later.eventual().on_error(exec, [](const not_found&) { return -1; });
+    assert(!waiting.ready());
+    later.set_value(8);
+    assert(waiting.ready() && waiting.get() == 8 && exec.submitted == 3);
+    eventual_source<int> never;
+    auto failing = never.eventual().on_error(exec, [](const not_found&) { return -1; });
+    never.set_exception(std::make_exception_ptr(not_found()));
+    assert(failing.get() == -1 && exec.submitted == 4);
+
+    pass("eventual: on_error sends nothing to the executor for a value, and one call for a failure");
+}
+
+void test_on_error_and_a_result()
+{
+    work_stealing_task_pool pool(2);
+    using res = mini_result<std::string, int>;
+    auto fetch = nonblocking(pool, [](int code) { return code == 200 ? res::ok("body") : res::err(code); });
+
+    std::atomic<int> handled{0};
+    auto mend = [&](int code) {
+        ++handled;
+        return code == 404 ? res::ok("nothing there") : res::err(code);
+    };
+    auto ok = fetch(200).on_error(pool, mend);
+    auto none = fetch(404).on_error(pool, mend);
+    auto broken = fetch(500).on_error(pool, mend);
+    assert(ok.get().is_ok() && ok.get().unwrap_unchecked() == "body");
+    assert(none.get().is_ok() && none.get().unwrap_unchecked() == "nothing there");
+    assert(!broken.get().is_ok() && broken.get().unwrap_err_unchecked() == 500 && handled == 2);
+
+    // One set of handlers for both ways of failing: an exception, and an error in a result
+    auto either = nonblocking(pool, [](int code) -> res {
+        if (code == 0)
+            throw not_found();
+        return code == 200 ? res::ok("body") : res::err(code);
+    });
+    auto both = [&](int code) {
+        return either(code).on_error(pool, [](const not_found&) { return res::ok("thrown, caught"); },
+                                     [](int) { return res::ok("error, mended"); });
+    };
+    assert(both(0).get().unwrap_unchecked() == "thrown, caught");
+    assert(both(503).get().unwrap_unchecked() == "error, mended");
+    assert(both(200).get().unwrap_unchecked() == "body");
+
+    pass("eventual: on_error handles a result's error as it handles an exception");
+}
+
+void test_finally_runs_once_whatever_happened()
+{
+    work_stealing_task_pool pool(3);
+    auto work = nonblocking(pool, [](int x) -> int {
+        if (x < 0)
+            throw not_found();
+        return x + 1;
+    });
+
+    // After a value, and after a failure; and the same value or failure carries on
+    std::atomic<int> ran{0};
+    auto good = work(1).finally(pool, [&] { ++ran; });
+    assert(good.get() == 2 && ran == 1);
+    auto bad = work(-1).finally(pool, [&] { ++ran; });
+    try {
+        bad.get();
+        assert(false);
+    } catch (const not_found&) {
+    }
+    assert(ran == 2);
+
+    // It can see how things ended
+    std::atomic<int> saw_value{0}, saw_failure{0};
+    auto look = [&](const eventual<int>& settled) {
+        assert(settled.ready());
+        if (settled.failed())
+            ++saw_failure;
+        else
+            saw_value += *settled.try_get();
+    };
+    work(41).finally(pool, look).wait();
+    work(-1).finally(pool, look).wait();
+    assert(saw_value == 42 && saw_failure == 1);
+
+    // If it throws, that replaces what was there
+    auto spoiled = work(1).finally(pool, [] { throw too_slow(); });
+    auto respoiled = work(-1).finally(pool, [] { throw too_slow(); });
+    for (auto& e : {spoiled, respoiled})
+        try {
+            e.get();
+            assert(false);
+        } catch (const too_slow&) {
+        }
+
+    // catch, then finally: the handler first, the clean-up after it, once
+    std::vector<int> order;
+    std::mutex order_mutex;
+    auto note = [&](int what) {
+        std::lock_guard<std::mutex> lock(order_mutex);
+        order.push_back(what);
+    };
+    auto whole = work(-1)
+                     .on_error(pool, [&](const not_found&) { note(1); return 0; })
+                     .finally(pool, [&] { note(2); });
+    assert(whole.get() == 0 && order == (std::vector<int>{1, 2}));
+
+    // A call given up by a cancelled scope: finally still runs, and sees the cancellation
+    {
+        eventual_scope<work_stealing_task_pool> scope(pool);
+        eventual_source<int> gate;
+        std::atomic<int> made{0}, cleaned{0}, cancelled{0};
+        auto step = scope.nonblocking([&](int x) { ++made; return x; });
+        auto last = step(gate.eventual()).finally(pool, [&](const eventual<int>& settled) {
+            ++cleaned;
+            try {
+                settled.get();
+            } catch (const eventual_cancelled&) {
+                ++cancelled;
+            }
+        });
+        scope.cancel();
+        assert((last.wait(), last.failed()) && made == 0 && cleaned == 1 && cancelled == 1);
+        gate.set_value(1);
+        assert(made == 0 && cleaned == 1);
+    }
+
+    // eventual<void>
+    std::atomic<int> closed{0};
+    auto act = nonblocking(pool, [] {});
+    act().finally(pool, [&] { ++closed; }).get();
+    assert(closed == 1);
+
+    pass("eventual: finally runs once after a value, a failure or a cancellation; what it throws replaces them");
+}
+
+void test_attempt_is_the_three_as_one_function()
+{
+    work_stealing_task_pool pool(3);
+    std::atomic<int> open{0}, most_open{0}, handled{0};
+    auto fetch = attempt(pool, [&](int id) -> std::string {
+                     const int now = ++open;
+                     int seen = most_open.load();
+                     while (seen < now && !most_open.compare_exchange_weak(seen, now)) {
+                     }
+                     if (id == 0)
+                         throw not_found();
+                     if (id < 0)
+                         throw too_slow();
+                     return "customer " + std::to_string(id);
+                 })
+                     .on_error([&](const not_found&) { ++handled; return std::string("nobody"); })
+                     .finally([&] { --open; });
+
+    assert(fetch(7).get() == "customer 7" && fetch(0).get() == "nobody" && handled == 1);
+    auto unhandled = fetch(-1);
+    try {
+        unhandled.get();
+        assert(false);
+    } catch (const too_slow&) {
+    }
+    assert(open == 0);                               // every call was cleaned up after, however it ended
+
+    // Called as a nonblocking function is: with eventuals, and its eventual passed on
+    auto pick = nonblocking(pool, [](int x) { return x; });
+    auto shout = nonblocking(pool, [](const std::string& s) { return s + "!"; });
+    assert(shout(fetch(pick(3))).get() == "customer 3!" && open == 0);
+
+    // More handlers later add up, in order; an attempt with neither is a nonblocking function
+    auto more = fetch.on_error([](const too_slow&) { return std::string("later"); });
+    assert(more(-1).get() == "later" && more(0).get() == "nobody");
+    auto plain = attempt(pool, [](int x) { return x + 1; });
+    assert(plain(1).get() == 2);
+    auto only_finally = attempt(pool, [](int x) { return x + 1; }).finally([&] { ++handled; });
+    assert(only_finally(1).get() == 2 && handled == 3);
+
+    // Many at once, each failing or not: every one is cleaned up exactly once
+    std::vector<eventual<std::string>> all;
+    for (int i = 0; i < 3000; ++i)
+        all.push_back(more(i % 3 - 1));
+    int nobody = 0, later = 0, found = 0;
+    for (auto& e : all) {
+        const std::string& s = e.get();
+        nobody += s == "nobody";
+        later += s == "later";
+        found += s.rfind("customer", 0) == 0;
+    }
+    assert(nobody == 1000 && later == 1000 && found == 1000 && open == 0);
+
+    pass("eventual: attempt(body).on_error(...).finally(...) is one wrapped function; 3,000 at once all cleaned up");
+}
+
+void test_catch_and_finally_on_a_pool_of_one()
+{
+    // The waiter is the only thread that can run anything: it must help through on_error and finally too
+    mutex_task_pool pool(1);
+    auto work = attempt(pool, [](int x) -> int {
+                    if (x % 2)
+                        throw not_found();
+                    return x;
+                })
+                    .on_error([](const not_found&) { return -1; });
+    std::atomic<int> cleaned{0};
+    auto outer = nonblocking(pool, [&] {
+        int sum = 0;
+        for (int i = 0; i < 50; ++i)
+            sum += work(i).finally(pool, [&] { ++cleaned; }).get();    // waits from the pool's one thread
+        return sum;
+    })();
+    assert(outer.get() == 25 * -1 + (0 + 48) * 25 / 2 && cleaned == 50);
+    pass("eventual: on_error and finally on a pool of one thread, waited for from that thread");
+}
+
+#if defined(TS_MOVEABLES_EVENTUAL_HAS_OVERLOADED)
+void test_nonblocking_overloaded()
+{
+    work_stealing_task_pool pool(2);
+    auto describe = nonblocking_overloaded(
+        pool, [](int x) { return std::string("int ") + std::to_string(x); },
+        [](const std::string& s) { return "string " + s; }, [](double) { return std::string("double"); });
+    auto number = nonblocking(pool, [] { return 6; });
+    auto text = nonblocking(pool, [] { return std::string("six"); });
+    assert(describe(1).get() == "int 1" && describe(std::string("a")).get() == "string a" && describe(1.5).get() == "double");
+    assert(describe(number()).get() == "int 6" && describe(text()).get() == "string six");   // chosen by the eventual's type
+
+    // The same set as a result's handlers
+    using res = snicholls::result<std::string, int>;
+    auto fetch = nonblocking(pool, [](int code) { return code == 200 ? res(snicholls::ok(std::string("body"))) : res(snicholls::err(code)); });
+    auto mended = fetch(404).on_error(pool, snicholls::overloaded{[](int code) { return res(snicholls::ok("mended " + std::to_string(code))); }});
+    assert(mended.get().is_ok() && mended.get().unwrap_unchecked() == "mended 404");
+
+    pass("eventual: nonblocking_overloaded wraps an overload set; an overloaded handles a core result's error");
+}
+#endif
+
 void run_eventual_tests()
 {
     {
@@ -840,6 +1191,15 @@ void run_eventual_tests()
     test_deadline_on_a_manual_clock();
     test_deadline_in_real_time_and_by_hand();
     test_cancel_under_load();
+    test_on_error_catches_as_catch_does();
+    test_on_error_costs_a_value_nothing();
+    test_on_error_and_a_result();
+    test_finally_runs_once_whatever_happened();
+    test_attempt_is_the_three_as_one_function();
+    test_catch_and_finally_on_a_pool_of_one();
+#if defined(TS_MOVEABLES_EVENTUAL_HAS_OVERLOADED)
+    test_nonblocking_overloaded();
+#endif
     {
         work_stealing_task_pool pool(4);
         stress(pool, "eventual: 4 threads build and wait on 240 trees of 63 calls each (work_stealing_task_pool)");

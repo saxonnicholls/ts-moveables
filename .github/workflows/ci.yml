@@ -155,6 +155,11 @@ jobs:
       - name: Eventual demo
         run: make demo-eventual CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
+      # on_error, finally and attempt: eight kinds of failure thrown at five handlers, a transfer cleaned up from
+      # every state it can be left in, a deadline caught, and 3,000 calls each cleaned up exactly once
+      - name: Try, catch, finally demo
+        run: make demo-try-catch-finally CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
+
       # One Lempel-Ziv tree built by many threads through nonblocking(): checks the tree, and that threads met on
       # fewer than one in a hundred of the branches they added
       - name: Lempel-Ziv tree demo

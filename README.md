@@ -150,7 +150,7 @@ Moved-from objects are always left valid and usable.
 | `concurrent/intern_pool.hpp` | `intern_pool<T, Hash, Eq>` — content-addressed interning (hash-consing) | `boost::flyweight` | — (would fork identity) | quiescent; canonical pointers survive |
 | `concurrent/mpmc_queue.hpp` | `mpmc_queue<T>` (bounded, lock-free) | Vyukov bounded MPMC / moodycamel | — | quiescent, contents transfer |
 | `concurrent/hazard_pointer.hpp` | `hazard_pointer`, `hazard_pointer_obj_base`, `make_hazard_pointer` (the C++26 interface) + `hazard_domain`, `static_hazard_domain`, `basic_hazard_pointer`, `hazard_guard`, `hazard_reclaimer` | C++26 `<hazard_pointer>` / `folly::hazptr` | — | the domain takes its engine with it; a handle transfers its slot |
-| `concurrent/eventual.hpp` | `eventual<T>`, `nonblocking(executor, f)`, `eventual_scope` (cancel, deadlines), `eventual_stop_token`, `eventual_source<T>`, `thread_executor`, `async_executor`, `inline_executor` | `std::future` + `std::async` / `folly::Future` / HPX `dataflow` | shares the value (a handle) | the handle |
+| `concurrent/eventual.hpp` | `eventual<T>` (with `on_error`, `finally`), `nonblocking(executor, f)`, `attempt(executor, f)`, `nonblocking_overloaded`, `eventual_scope` (cancel, deadlines), `eventual_stop_token`, `eventual_source<T>`, `thread_executor`, `async_executor`, `inline_executor` | `std::future` + `std::async` / `folly::Future` / HPX `dataflow` | shares the value (a handle) | the handle |
 | `concurrent/treiber_stack.hpp` | `treiber_stack<T>` (unbounded, lock-free LIFO) | `boost::lockfree::stack` | — | quiescent, contents transfer |
 | `concurrent/michael_scott_queue.hpp` | `michael_scott_queue<T>` (unbounded, lock-free FIFO) | `boost::lockfree::queue` / `folly::UMPMCQueue` | — | quiescent, contents transfer |
 | `concurrent/harris_michael_list.hpp` | `harris_michael_list<T, Compare>` (lock-free ordered set) | `cds::container::MichaelList` | — | quiescent, contents transfer |
@@ -524,6 +524,54 @@ The header itself is C++17 and does not include snicholls-core: a result is reco
 - A plain argument is moved into the call, and a reference in `std::ref` must outlive it.
 - A call that is already running cannot be stopped from outside; see the next section for what cancelling and deadlines can and cannot do.
 
+### Catching and cleaning up: `on_error`, `finally`, `attempt`
+
+The language's `try`, `catch` and destructors work on the code that is running now. A call made through `nonblocking` has not happened yet: the `try` block around it is left before it runs, and a destructor runs when the scope is left, not when the chain has settled. So before these, the only place to catch was around the final `get()`, on the thread that blocks, and clean-up after several calls that may each fail had to be written there by hand.
+
+```cpp
+auto report = format_(find_(id))
+                  .on_error(pool, [](const not_found&) { return std::string("nobody"); },   // catch one type
+                                  [](const std::exception&) -> std::string { throw; })      // rethrow the rest
+                  .finally(pool, [&] { connection.close(); });                              // always, once
+```
+
+Both are attached now, return an eventual at once, and run later.
+
+| | `on_error(executor, handlers...)` | `finally(executor, f)` |
+|---|---|---|
+| **Runs when** | the eventual failed: an exception from its call or from anything it depended on, or (for an `eventual<result<V, E>>`) a result holding an error | the eventual has settled, however: a value, a failure, a call given up by a cancelled scope or by a deadline. Exactly once |
+| **Is given** | the exception, by the handler's parameter type; or the result's error | nothing, or the settled eventual (`failed()`, `try_get()` and `get()` say how it ended) |
+| **Gives** | an eventual of the same type: the value untouched, or what the handler returned, or the failure if no handler takes it | an eventual of the same type: the same value or failure |
+| **If it throws** | that replaces the failure; a bare `throw;` passes the original on | that replaces the value or the failure, as in Dart and Java |
+| **Cost when nothing failed** | nothing goes to the executor: the value passes through on the thread that delivered it | one call on the executor |
+
+**Handlers are tried in order, as `catch` clauses are.** The first that fits is called, and what it throws is not offered to the ones after it.
+
+| A handler that takes | Is called for |
+|---|---|
+| one type, `[](const not_found&)` or a function `int recover(const std::exception&)` | an exception of that type or derived from it |
+| nothing, `[] { ... }` | any exception; and a result's error |
+| a `std::exception_ptr` | any exception |
+| a result's error type, or an `overloaded` of several | a result holding that error |
+
+A handler returns the value to carry on with, so its return type must convert to the eventual's (a handler that only rethrows says so: `-> std::string { throw; }`). A cancelled or timed-out call fails with `eventual_cancelled`; catch that type to handle it.
+
+**`attempt` is the three as one wrapped function.** It wraps the body in `nonblocking` itself, and is called as a `nonblocking` function is:
+
+```cpp
+auto balance_ = attempt(pool, balance_of)                       // legacy blocking code, unchanged
+                    .on_error([](const no_such_account&) { return 0; },
+                              [](const ledger_down&) { return -1; })
+                    .finally(close_connection);
+auto total = add_(balance_(a), balance_(b));                    // eventuals, at once
+```
+
+Each function is held by its own type, so nothing is type-erased, and an `attempt` with no handlers or no finally function does not pay for one. `on_error` may be given more than once and the handlers add up in order; the handlers always run before the finally function.
+
+`make demo-try-catch-finally` shows all of it: eight kinds of failure and the handler each reaches, throw and rethrow, `finally` after every way a call can end, a transfer of three steps cleaned up from whatever state a failure left it in, nesting, a deadline caught, results, and 3,000 calls at once each cleaned up exactly once. `make demo-eventual` has a shorter version as its eighth section.
+
+**`nonblocking_overloaded(executor, f, g, h)`** is `nonblocking(executor, overloaded{f, g, h})` spelled once: one wrapped function, the overload chosen by the arguments' types (an `eventual<int>` chooses the `int` overload). It is there where snicholls-core is on the include path and the build is C++20.
+
 ### Cancelling, and deadlines: `eventual_scope`
 
 A scope is a group of calls that can be stopped together, by hand or by a deadline.
@@ -581,7 +629,7 @@ A call through `nonblocking` costs about 2 microseconds, the same as a `std::fut
 
 ### How `eventual` is tested
 
-25 tests in the main suite, and one more with snicholls-core's functional programming when built as C++20. Nothing sleeps to make a point: a call is held back by a gate the test opens when it chooses, so "not ready yet" is a fact and not a race against a clock.
+31 tests in the main suite, and two more with snicholls-core when built as C++20. Nothing sleeps to make a point: a call is held back by a gate the test opens when it chooses, so "not ready yet" is a fact and not a race against a clock.
 
 - On a pool of one thread, 41 dependent calls are composed on a value that does not exist; other work still goes through the pool, and nothing has been called.
 - Two calls that share no argument each wait to see the other running.
@@ -589,6 +637,9 @@ A call through `nonblocking` costs about 2 microseconds, the same as a `std::fut
 - An exception at the head of a chain: nothing downstream is called, and `get()` rethrows the original.
 - Results: opened, passed on, not wrapped twice, first error of two; once with a result type written for the test and, as C++20, again with snicholls-core's own.
 - Scopes: cancel gives up a chain that is waiting on a value that never comes, at once, and calls nothing; a running call is not interrupted, and one that takes a token (ours or `std::stop_token`) returns early; a two-second deadline on a manual clock holds at 1,999 ms and passes at 2,000; a real-time deadline releases a waiter blocked in `get()`; a scope cancelled under three threads making calls leaves every eventual with its value or `eventual_cancelled`.
+- `on_error`: handlers tried in order by type, a base of what was thrown, anything; no handler fits and the failure passes on; a handler recovers, throws another, or rethrows with a bare `throw;`, and what it throws is not offered to the handlers after it; a value sends nothing to the executor (counted); a result's error handled by the same handlers.
+- `finally`: once after a value, a failure and a call given up by a cancelled scope; it sees how things ended; what it throws replaces them; after `on_error`, in that order.
+- `attempt`: 3,000 calls at once, a third failing each way, every one cleaned up exactly once; and on a pool of one thread, waited for from that thread.
 - Every executor runs the same body: a pool, `task_pool&`, `thread_executor`, `async_executor`, `inline_executor`.
 - Four threads build and wait on 240 trees of 63 calls each, on four workers and again on one.
 
@@ -1688,7 +1739,8 @@ Working programs, not snippets. Each builds and runs with one make target, and m
 | [remote_compute_demo](demos/remote_compute/remote_compute_demo.cpp) | `make demo-remote` | remote `std::async` / `std::invoke` on named machines, over this library's TCP and thread pools: kernels dispatched by a compile-time perfect hash, a field-wise binary wire format refused on a signature mismatch, mutual HMAC-SHA256 authentication, long jobs with progress and cancel, health pings, sessions that survive a reconnect, and UDP discovery. The self-test puts the client and every worker in one process on 127.0.0.1, so CI runs the whole protocol on one runner. C++20 and POSIX (the library stays C++17); [details below](#remote-execution-demo) |
 | [tokenizer_bench](demos/tokenizer/tokenizer_bench.cpp) | `make bench-tokenizer` | byte-level BPE, the tokenizer of GPT-4 and its relatives, **token for token tiktoken's**: on GPT-4's vocabulary level with toktok, the fastest of the eleven encoders we raced, at 32 threads (1,922 MB/s) and on new text, second to it from 2 to 16 threads, and first on every measure with a vocabulary of your own. The split pattern written as code with an SSE2 fast path, a per-thread memo of short pieces, one long text cut at proved piece boundaries across [`parallel_for`](#parallel_for), on snicholls-core's merge. Checks every document against tiktoken before timing anything. C++20 (the library stays C++17); [details below](#bpe-tokenizer-demo) |
 | [collective_demo](demos/collective_demo.cpp) | `make demo-collective` | [collectives over TCP](#collectives-over-tcp-netcollectivehpp) as data-parallel training uses them: four processes connect a full mesh, broadcast rank 0's weights and run five steps of allreduce and SGD; every rank checks every sum against the sequential rank-order reference, bit for bit, and the weights stay identical everywhere. `collective_demo rank R host:port,...` runs one rank of a real job. C++20 and POSIX |
-| [eventual_demo](demos/eventual_demo.cpp) | `make demo-eventual` | [`eventual` and `nonblocking`](#eventual-and-nonblocking-concurrenteventualhpp) seven ways: three blocking functions composed in microseconds on a pool, on a `std::thread` per call and through `std::async`; a report built from three lookups that the wrapper runs side by side (194 ms where one after another is 400 ms); the same report when a lookup fails, where the functions after it are never called; a call waiting on a hundred others on a pool of one thread; and a report with 300 ms to finish and a lookup that takes 5 seconds, where the waiter is released at the deadline and the lookup sees its stop token; one example of every kind of callable; and snicholls-core's `overloaded`, `first_match` and combinators, with one sum composed six ways and the calls each makes on the pool counted. It fails if an answer is wrong, something ran that should not have, or composing took the time of the work |
+| [eventual_demo](demos/eventual_demo.cpp) | `make demo-eventual` | [`eventual` and `nonblocking`](#eventual-and-nonblocking-concurrenteventualhpp) eight ways: three blocking functions composed in microseconds on a pool, on a `std::thread` per call and through `std::async`; a report built from three lookups that the wrapper runs side by side (194 ms where one after another is 400 ms); the same report when a lookup fails, where the functions after it are never called; a call waiting on a hundred others on a pool of one thread; and a report with 300 ms to finish and a lookup that takes 5 seconds, where the waiter is released at the deadline and the lookup sees its stop token; one example of every kind of callable; and snicholls-core's `overloaded`, `first_match` and combinators, with one sum composed six ways and the calls each makes on the pool counted; and `on_error`, `finally` and `attempt` on blocking code that opens a connection and throws half way, with every connection closed. It fails if an answer is wrong, something ran that should not have, or composing took the time of the work |
+| [try_catch_finally_demo](demos/try_catch_finally_demo.cpp) | `make demo-try-catch-finally` | [`on_error`, `finally` and `attempt`](#catching-and-cleaning-up-on_error-finally-attempt) on blocking code that throws: a `try` block and a guard's destructor around a call that has not happened, which catch and guard nothing; eight things thrown (two families of exception, `std::bad_alloc`, an enum, an `int`) at five handlers, and which handler each reaches; a handler that translates, one that rethrows with a bare `throw;`, one that retries; `finally` once after a value, a failure, a handled failure, a handler that throws, a cancellation and a deadline; a transfer of three steps, any of which may fail, settled or given back from whatever state it was left in; an attempt nested in an attempt; a deadline caught and answered from a cache; snicholls-core's `result` errors handled by the same handlers, with `overloaded` and `nonblocking_overloaded`; and 3,000 calls at once failing five ways, each cleaned up exactly once. It fails if a failure reaches the wrong handler or clean-up runs other than once |
 | [lz_tree_demo](demos/lz_tree_demo.cpp) | `make demo-lz-tree` | one Lempel-Ziv (LZ78) tree of 24 MB of text built by up to 16 threads at once. The function that parses a fragment is an ordinary loop; [`nonblocking`](#eventual-and-nonblocking-concurrenteventualhpp) runs it on every fragment and merges the parts in pairs. Readers take no lock; two threads meet only when both add a branch to the same node at the same moment, which was 0.0003% to 0.004% of branches. On one thread it builds exactly the plain tree, at the plain tree's speed. It fails if a tree is wrong or threads met on more than 1% of branches |
 | [hazard_pointer_demo](demos/hazard_pointer_demo.cpp) | `make demo-hazard` | [hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp) eight ways, each with its throughput: a routing table replaced 5,000 times under four readers that never block; a pipeline of two lock-free queues and a buffer pool, held in a plain struct that is built in one place and moved to where it runs; the same workload with each thread reclaiming for itself and with a dedicated reclaimer thread; a hazard pointer made on one thread and handed to another; a session table (`lock_free_hash_map`) that grows from 16 buckets to 16,384 while four threads serve requests from it; one side of an order book (`harris_michael_list`) walked in price order while levels come and go; and settings behind `moveable_atomic_unique_ptr` and `moveable_atomic_shared_ptr`, read by four threads while two replace them; and a timer queue (`lock_free_skip_list`) that four threads schedule into and cancel from while one fires whatever is due next. It fails if a reader sees a freed table, a job is lost or repeated, a session or a price level that should be there is missed, or anything retired is left unreclaimed |
 | [time_master_demo](demos/time_master_demo.cpp) | `make demo-timemaster` | a production periodic-event scheduler (TimeMaster) rebuilt on [`event_loop`](#event_loop) in ~60 lines: closures at intervals, add-while-running from any thread, cancel by id, drift-free *and* burst-free cadence asserted, teardown measured in microseconds — and the whole scheduler is a moveable value, which its Boost.Asio ancestor never was |
