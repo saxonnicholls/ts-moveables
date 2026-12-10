@@ -103,6 +103,10 @@ if(TS_MOVEABLES_BUILD_TESTS)
         tests/interfaces/ws_extension_test.cpp
         tests/interfaces/loop_clock_test.cpp)
     target_link_libraries(ts_moveables_tests PRIVATE snicholls::ts_moveables)
+    if(MSVC)
+        # tests_eventual.cpp instantiates more templates than an object file's default section limit holds (C1128)
+        target_compile_options(ts_moveables_tests PRIVATE /bigobj)
+    endif()
     add_test(NAME unit_tests COMMAND ts_moveables_tests)
 
     add_executable(ts_moveables_demo TSMoveables/main.cpp)
