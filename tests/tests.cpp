@@ -48,6 +48,12 @@ void run_random_tests();
 void run_hazard_pointer_tests();
 void run_hazard_structures_tests();
 void run_atomic_smart_ptr_tests();
+void run_protocol_delegate_concept_tests();
+void run_protocol_delegate_interface_tests();
+void run_ws_extension_concept_tests();
+void run_ws_extension_interface_tests();
+void run_loop_clock_concept_tests();
+void run_loop_clock_interface_tests();
 void run_hazard_reclamation_concept_tests();
 void run_hazard_reclamation_interface_tests();
 
@@ -952,6 +958,12 @@ int main(int argc, char** argv)
     run_transport_concept_tests();
     run_transport_interface_tests();
     run_random_tests();
+    run_protocol_delegate_concept_tests();
+    run_protocol_delegate_interface_tests();
+    run_ws_extension_concept_tests();
+    run_ws_extension_interface_tests();
+    run_loop_clock_concept_tests();
+    run_loop_clock_interface_tests();
     run_hazard_reclamation_concept_tests();
     run_hazard_reclamation_interface_tests();
     run_hazard_pointer_tests();

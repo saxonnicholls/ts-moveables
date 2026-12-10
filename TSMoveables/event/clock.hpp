@@ -69,41 +69,12 @@
 #include <mutex>
 #include <utility>
 
+#include "../interfaces/loop_clock.hpp"
+
 namespace snicholls {
 
-// The loop's clock. time_point keeps steady_clock's representation so the
-// timer heap and every public signature are unchanged - what varies is who
-// decides what the number means.
-class loop_clock {
-public:
-    using time_point = std::chrono::steady_clock::time_point;
-    using duration   = std::chrono::nanoseconds;
-
-    virtual ~loop_clock() = default;
-
-    virtual time_point now() const noexcept = 0;
-
-    // Real milliseconds the poller may block while the next deadline sits at
-    // `until` in this clock's timeline. -1 means "block indefinitely", 0 means
-    // "do not block".
-    virtual long long block_for(time_point until) const noexcept = 0;
-
-    // The loop installs a waker here, so a clock that only moves on command can
-    // say so. Without it, advance() would leave the loop asleep in the poller
-    // until something unrelated woke it - the timer would be due and nobody
-    // would look.
-    virtual void set_waker(std::function<void()> wake) { waker_ = std::move(wake); }
-
-protected:
-    void wake() const
-    {
-        if (waker_)
-            waker_();
-    }
-
-private:
-    std::function<void()> waker_;
-};
+// The loop's clock, loop_clock, is the interface in interfaces/loop_clock.hpp (its concept twin is
+// concepts/loop_clock.hpp). The clocks below are the shipped implementations.
 
 // --------------------------------------------------------------- real time
 //

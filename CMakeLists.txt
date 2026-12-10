@@ -93,8 +93,14 @@ if(TS_MOVEABLES_BUILD_TESTS)
         tests/tests_atomic_smart_ptr.cpp
         tests/concepts/transport_delegate_test.cpp
         tests/concepts/hazard_reclamation_test.cpp
+        tests/concepts/protocol_delegate_test.cpp
+        tests/concepts/ws_extension_test.cpp
+        tests/concepts/loop_clock_test.cpp
         tests/interfaces/transport_delegate_test.cpp
-        tests/interfaces/hazard_reclamation_test.cpp)
+        tests/interfaces/hazard_reclamation_test.cpp
+        tests/interfaces/protocol_delegate_test.cpp
+        tests/interfaces/ws_extension_test.cpp
+        tests/interfaces/loop_clock_test.cpp)
     target_link_libraries(ts_moveables_tests PRIVATE snicholls::ts_moveables)
     add_test(NAME unit_tests COMMAND ts_moveables_tests)
 

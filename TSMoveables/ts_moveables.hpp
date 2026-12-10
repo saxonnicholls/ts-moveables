@@ -54,6 +54,12 @@
 #include "net/url.hpp"                           // IWYU pragma: export
 #include "concepts/transport_delegate.hpp"       // IWYU pragma: export (transport_delegate's concept twin)
 #include "interfaces/transport_delegate_conformance.hpp"// IWYU pragma: export (the kit every transport runs through)
+#include "concepts/protocol_delegate.hpp"        // IWYU pragma: export (protocol_delegate's and connection_host's concept twins)
+#include "interfaces/protocol_delegate_conformance.hpp" // IWYU pragma: export (the kit every protocol runs through)
+#include "concepts/ws_extension.hpp"             // IWYU pragma: export (ws_extension's concept twin)
+#include "interfaces/ws_extension_conformance.hpp" // IWYU pragma: export (the kit every WebSocket extension runs through)
+#include "concepts/loop_clock.hpp"               // IWYU pragma: export (loop_clock's concept twin)
+#include "interfaces/loop_clock_conformance.hpp" // IWYU pragma: export (the kit every loop clock runs through)
 #include "concurrent/synchronized.hpp"                 // IWYU pragma: export
 #include "concurrent/synchronized_heterogeneous.hpp"   // IWYU pragma: export
 #include "random/os_random_source.hpp"              // IWYU pragma: export (the OS's secure random bytes, core's random_source)

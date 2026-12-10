@@ -22,6 +22,8 @@
 #include "../../TSMoveables/http/websocket.hpp"
 #ifdef SNICHOLLS_AUTOBAHN_DEFLATE
 #include "../../TSMoveables/http/websocket_deflate.hpp"
+#include "../../TSMoveables/concepts/ws_extension.hpp"
+#include "../../TSMoveables/interfaces/ws_extension_conformance.hpp"
 #endif
 
 #include <cstdio>
@@ -69,6 +71,18 @@ int main(int argc, char** argv)
     permessage_deflate::options dopt;
     dopt.max_decompressed = 24u * 1024 * 1024;
     ws.extension_factory = deflate_factory(dopt);
+
+    // This is the one binary in the repository that links zlib, so it is where the shipped extension is held to
+    // ws_extension's contract: the concept, and the conformance kit, before a single Autobahn case is served
+    static_assert(is_ws_extension_like_v<permessage_deflate>, "permessage_deflate no longer matches ws_extension_like");
+    {
+        permessage_deflate fresh(dopt);
+        const auto failures = check_ws_extension(fresh, "client_max_window_bits");
+        for (const auto& f : failures)
+            std::fprintf(stderr, "permessage-deflate fails ws_extension's contract: %s\n", f.c_str());
+        if (!failures.empty())
+            return 1;
+    }
 #endif
 
     server srv(cfg);

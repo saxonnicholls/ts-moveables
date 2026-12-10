@@ -400,22 +400,37 @@ namespace snicholls
     // parking), same tradeoff as mpmc_task_pool.
     //
     // A node holds the callable itself: submit(F&&) on the concrete pool is one
-    // allocation and one virtual call to run, where a std::function in a node
+    // allocation and one indirect call to run, where a std::function in a node
     // was two allocations for a capture past its small buffer and an indirect
     // call inside an indirect call. submit(task) through the interface stores
     // the std::function in a node the same way.
     class work_stealing_task_pool final : public task_pool {
 
+        // The type of the callable is erased with one function pointer, not a
+        // vtable: a node is a private detail of this pool, not an interface
+        // anyone implements, so it has no virtual twin to keep. consume() runs
+        // the callable and frees the node.
         struct node {
-            virtual void run() = 0;
-            virtual ~node() = default;
+            void (*finish)(node*);
+
+            void consume() { finish(this); }
+
+        protected:
+            explicit node(void (*f)(node*)) noexcept : finish(f) {}
+            ~node() = default;
         };
         template <typename F>
         struct typed_node final : node {
             F f;
             template <typename G>
-            explicit typed_node(G&& g) : f(std::forward<G>(g)) {}
-            void run() override { f(); }
+            explicit typed_node(G&& g) : node(&typed_node::finish_typed), f(std::forward<G>(g)) {}
+
+            static void finish_typed(node* base)
+            {
+                // Freed whether or not the callable throws
+                std::unique_ptr<typed_node> self(static_cast<typed_node*>(base));
+                self->f();
+            }
         };
 
         struct core {
@@ -452,8 +467,7 @@ namespace snicholls
                 // Blocking here would deadlock a fork-join: every worker could
                 // be stuck submitting while none is free to drain. Run it inline
                 // instead - deadlock-free backpressure (the "caller runs" policy).
-                p->run();
-                delete p;
+                p->consume();
                 comp.done();
             }
 
@@ -486,8 +500,7 @@ namespace snicholls
                 std::uint64_t rng = self * 0x9E3779B97F4A7C15ull + 1;
                 for (;;) {
                     if (node* p = find_work(self, rng)) {
-                        p->run();
-                        delete p;
+                        p->consume();
                         comp.done();
                         continue;
                     }
