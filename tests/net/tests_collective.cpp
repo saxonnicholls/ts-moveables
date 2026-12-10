@@ -584,11 +584,18 @@ void test_killed_peer()
     std::vector<int> peer(2, -1);
     std::vector<double> took(2);
     std::vector<std::thread> ts;
+    std::atomic<int> finished{0};
+    int status = 0;
     for (int r = 0; r < 2; ++r)
         ts.emplace_back([&, r] {
             auto c = collective::connect(j.cfgs[std::size_t(r)], std::move(j.listeners[std::size_t(r)]));
             assert(c.is_ok());
             std::vector<float> v(50'000'000, 1.0f);
+            // Rank 0 joins the collective at once, so it is in the middle of it when rank 2 dies. Rank 1 joins only
+            // once rank 2 is dead: a sum needs every rank, so the collective cannot finish first, however fast the
+            // machine (a fast runner used to finish all 50 million floats inside the 20 ms, and nothing failed).
+            if (r == 1)
+                ::waitpid(child, &status, 0);
             const auto t0 = clock_type::now();
             const auto res = c->allreduce_sum(v.data(), v.size());
             took[std::size_t(r)] = std::chrono::duration<double>(clock_type::now() - t0).count();
@@ -596,10 +603,12 @@ void test_killed_peer()
             std::cout << "      rank " << r << " after " << took[std::size_t(r)] << " s: " << res.unwrap_err_unchecked().what() << "\n";
             code[std::size_t(r)] = res.unwrap_err_unchecked().code();
             peer[std::size_t(r)] = res.unwrap_err_unchecked().peer();
+            // Keep this rank's sockets open until the other has its answer: the peer it must name is rank 2
+            ++finished;
+            while (finished.load() < 2)
+                std::this_thread::yield();
         });
     for (auto& t : ts) t.join();
-    int status = 0;
-    ::waitpid(child, &status, 0);
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
     for (int r = 0; r < 2; ++r) {
         assert(code[std::size_t(r)] == collective_errc::peer_closed || code[std::size_t(r)] == collective_errc::io_error);
