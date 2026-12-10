@@ -9,6 +9,7 @@ We often need to move, so called "immovable" objects in C++ such as atomics, mut
 - **[`synchronized<T>`](#synchronizedt)** — a value bonded to its mutex, reachable only under the lock, plus ready-made thread-safe heterogeneous containers (variant / tuple / any / type map / bag)
 - **[`circular_buffer`](#circular_buffer)** — a wait-free SPSC ring with two honest cache-line-separated atomics; ~2 ns/op batched
 - **[`disruptor`](#disruptor)** — the LMAX pattern: pre-allocated events, consumer dependency graphs, batch consumption, single **and** multi-producer; ~1 ns/event batched
+- **[`concurrent_table`](#a-table-that-never-blocks-concurrentconcurrent_tablehpp)** — a table any thread updates, reads and listens to, and nobody waits for: row updates, column updates, change by change to listeners, tables that listen to tables; a row is a struct, a tuple, an array, a vector or another library's object
 - **[`eventual` and `nonblocking`](#eventual-and-nonblocking-concurrenteventualhpp)** — write blocking functions and call them without blocking: one wrapper per function, results passed to the next call before they exist, no thread waiting on an argument, on any pool, `std::thread` or `std::async`
 - **[hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp)** — safe memory reclamation for lock-free structures: the C++26 `<hazard_pointer>` interface member for member, plus domains that are moveable values, handles that cross threads, a reader path that is a plain store where the operating system allows it, and a choice of where reclamation runs. On them, an unbounded lock-free stack and queue, an ordered list, a hash map that grows without moving anything, an ordered map (a skip list), and atomic `unique_ptr` and `shared_ptr` whose readers take no lock and no reference
 - **[`intern_pool`](#intern_pool)** — content-addressed interning: identical values collapse to one shared, immutable instance (equal data ⇒ one pointer), self-cleaning via weak references, collision-safe by exact compare
@@ -63,6 +64,7 @@ No special member functions to write; the rule of zero is back. **Now reach for:
 | You want to… | Use |
 |---|---|
 | make a class holding a mutex / atomic / cv / … **moveable** | the [moveable primitive](#the-types) — `moveable_mutex`, `moveable_atomic`, `moveable_semaphore`, `moveable_latch`, … |
+| keep a **table that many threads update** and others watch, with no lock | [`concurrent_table<Row, Key, Params>`](#a-table-that-never-blocks-concurrentconcurrent_tablehpp) |
 | call **blocking functions without blocking**, and pass results on before they exist | [`nonblocking(executor, f)` and `eventual<T>`](#eventual-and-nonblocking-concurrenteventualhpp) |
 | touch a value **only under its lock** | [`synchronized<T>`](#synchronizedt) (+ heterogeneous `variant` / `tuple` / `any` / type-map / bag) |
 | **publish a latest value** to many readers — a quote, a portfolio, a limit | [`seqlock<T>`](#seqlock) — readers write nothing shared, the writer never waits |
@@ -151,6 +153,7 @@ Moved-from objects are always left valid and usable.
 | `concurrent/mpmc_queue.hpp` | `mpmc_queue<T>` (bounded, lock-free) | Vyukov bounded MPMC / moodycamel | — | quiescent, contents transfer |
 | `concurrent/hazard_pointer.hpp` | `hazard_pointer`, `hazard_pointer_obj_base`, `make_hazard_pointer` (the C++26 interface) + `hazard_domain`, `static_hazard_domain`, `basic_hazard_pointer`, `hazard_guard`, `hazard_reclaimer` | C++26 `<hazard_pointer>` / `folly::hazptr` | — | the domain takes its engine with it; a handle transfers its slot |
 | `concurrent/eventual.hpp` | `eventual<T>` (with `on_error`, `finally`), `nonblocking(executor, f)`, `attempt(executor, f)`, `nonblocking_overloaded`, `eventual_scope` (cancel, deadlines), `eventual_stop_token`, `eventual_source<T>`, `thread_executor`, `async_executor`, `inline_executor` | `std::future` + `std::async` / `folly::Future` / HPX `dataflow` | shares the value (a handle) | the handle |
+| `concurrent/concurrent_table.hpp` | `concurrent_table<Row, Key, Params>`, `table_change`, `table_handle`, `table_connection`, `link` (C++20, with core); the row contract in `concepts/table_row.hpp` and `interfaces/table_row.hpp` | crtp `live_table` / a mutex and a map | not copyable | not moveable in this version |
 | `concurrent/treiber_stack.hpp` | `treiber_stack<T>` (unbounded, lock-free LIFO) | `boost::lockfree::stack` | — | quiescent, contents transfer |
 | `concurrent/michael_scott_queue.hpp` | `michael_scott_queue<T>` (unbounded, lock-free FIFO) | `boost::lockfree::queue` / `folly::UMPMCQueue` | — | quiescent, contents transfer |
 | `concurrent/harris_michael_list.hpp` | `harris_michael_list<T, Compare>` (lock-free ordered set) | `cds::container::MichaelList` | — | quiescent, contents transfer |
@@ -642,6 +645,105 @@ A call through `nonblocking` costs about 2 microseconds, the same as a `std::fut
 - `attempt`: 3,000 calls at once, a third failing each way, every one cleaned up exactly once; and on a pool of one thread, waited for from that thread.
 - Every executor runs the same body: a pool, `task_pool&`, `thread_executor`, `async_executor`, `inline_executor`.
 - Four threads build and wait on 240 trees of 63 calls each, on four workers and again on one.
+
+## A table that never blocks (`concurrent/concurrent_table.hpp`)
+
+A table of rows that any thread may update, read and listen to, and that never makes a thread wait: for a portfolio, a quote board, a risk report, anything displayed or streamed while it changes. C++20, with snicholls-core on the include path.
+
+```cpp
+struct position { std::int64_t security; double quantity, entry, last, pnl, pnl_home; };
+struct book { double fx = 1; };                                   // what every row depends on
+
+concurrent_table<position, std::int64_t, book> table({.derive = [](position& p, const book& b) {
+    p.pnl = p.quantity * (p.last - p.entry);                      // the rest of the row, from its inputs
+    p.pnl_home = p.pnl * b.fx;
+}});
+
+auto jpm = *table.upsert(1001, position{1001, 500, 240.0, 240.0});
+table.update(jpm, [](position& p) { p.last = 251.5; });           // a row update: any thread, never waits
+table.set<3>(jpm, 252.0);                                         // one cell, by its column
+table.update_params([](book& b) { b.fx = 1.52; });                // a column update: every row is derived again
+position now = table.read(jpm);                                   // a consistent copy: never waits
+
+auto c = table.on_change([](const auto& change) {                 // every change, in order for each row
+    change.for_each_changed([&](std::size_t column, const table_cell& was, const table_cell& is) { /* ... */ });
+});
+```
+
+**How nobody waits.** Each row has a gate of one word.
+
+- A writer takes the row with one compare-exchange, applies its change to a copy, derives the rest of the row, publishes it, and lets go.
+- A writer that finds the row held does not wait. It leaves its change on the gate and returns; the holder applies what has been left before it lets go, with one derivation and one notification for the lot. Three prices arriving at once for one security cost one recalculation.
+- A reader takes no part in that: it copies the row and checks a sequence number, and writes nothing.
+- A column update is not a lock on a column. What every row depends on (the portfolio's currency, an exchange rate, a hedge ratio) is the table's *parameters*, one value with a version. When it changes, the thread that changed it has each row derived again through the row's own gate. A row update that arrives meanwhile derives with the parameters current at that moment, so the two can meet in either order and the row comes out the same.
+
+**What a row can be.** Anything the row contract accepts ([`concepts/table_row.hpp`](TSMoveables/concepts/table_row.hpp), with its interface twin [`interfaces/table_row.hpp`](TSMoveables/interfaces/table_row.hpp) and one conformance kit):
+
+| Row | Columns | How it is published |
+|---|---|---|
+| a plain struct of numbers, ids and fixed strings; a `std::array` | at compile time (`set<3>`, `row_cell<3>`) and at run time | in place: a sequence number and atomic words, as [`seqlock`](#seqlock) does it. Nothing is allocated |
+| a `std::tuple` or `std::pair` | the same | in place where the standard library's tuple is trivially copyable; otherwise as below |
+| a `std::vector`; a struct with a `std::string` or a `std::vector` in it | at run time (and at compile time for the struct) | each update publishes a new immutable copy behind an atomic pointer, reclaimed by hazard pointers |
+| a row of another library (an object whose columns are the leaves of its fields) | as that library says, through `table_row_traits` | by the same rule |
+| `any_table_row` | at run time | a row whose shape is chosen while the program runs |
+
+A cell is reached at run time three ways: as a value (`table_cell`, which is snicholls-core's `sql_value`, so a SQL fetch and a listener use one type); by `set(row, column, value)`, which refuses a value the column's type cannot hold exactly and never truncates; and as the typed cell itself, with snicholls-core's `overloaded`, which converts and allocates nothing:
+
+```cpp
+table.visit(jpm, column, overloaded{[](double& price) { price *= 1.01; }, [](std::int64_t&) {}});
+```
+
+**The rest of the interface.**
+
+| | |
+|---|---|
+| `update_each(f)` | a column whose values differ by row: `f(key, row)` on every row, through each row's gate |
+| `options::derive_with_key` | a derivation that needs the row's key (a row of a matrix needs to know which row it is) |
+| `on_change(f)`, `on_params(f)` | listeners, called on the thread that published, before the row is let go: so one row's changes arrive in order. A listener that changes the same row again leaves its change for the holder, which is itself |
+| `link(source, target, map)` | a table that listens to a table: `map(change, target)` updates `target` from each change of `source` |
+| `for_each(f)`, `snapshot()` | the whole state, for a listener that has just arrived: each row exact, with its version |
+| `mark()`, `merge(mark, rows)` | a fetch of the whole table from somewhere slow. A row published since the mark keeps what it has, and is reported, not overwritten |
+
+**What it costs.** `make demo-portfolio-table`: a portfolio of 2,000 positions in five currencies, a row of 18 columns (144 bytes) of which 9 are derived. macOS, Apple Clang `-O2`, on the development machine, one thread unless it says otherwise.
+
+| | Each | A second |
+|---|---:|---:|
+| A quote (bid, ask, last), by handle, the row derived | 49 ns | 20 million |
+| The same by key, the lookup included | 70 ns | 14 million |
+| A read of one row, a consistent copy | 6 ns | 170 million |
+| A quote through a signal, with two tables listening behind the portfolio and updated by it | 181 ns | 5.5 million |
+| A column update (the portfolio's currency), every row derived again and both listening tables updated | 150 ns a row | 300 microseconds for 2,000 rows |
+
+Latency of one quote by handle, with the two readings of the clock that measure it (about 40 ns) included: p50 88 ns, p99 96 ns, p99.9 137 ns.
+
+Under load the figure that matters is a different one. With four quote threads, an FX thread (400 ticks) and a thread changing the hedge ratio and the benchmark (200 changes), each of those 600 deriving all 2,000 rows, a reader, and a listener counting every changed cell, the demo takes 2 million quotes in 1.2 seconds: 1.7 million a second. That is a twelfth of the single-thread figure, and the reasons are in what it is doing: every quote goes through a signal, whose emit takes a mutex; every change updates a table of five rows and then a table of one row, which all four threads meet on; and the listener compares 14 cells of every change. Meanwhile the reader took over 100 million consistent rows, none torn; no quote was lost; and every table agreed with the one it listens to.
+
+**What "never blocks" does not promise.**
+
+- A change left on a held row is applied when its holder gets to it. That is at once, unless the operating system has taken that thread off its core; the thread that left it is free either way.
+- A reader of one row tries again if that row is published while it copies.
+- A function given to the table (a change, `derive`, a listener) runs on whichever thread applies it. It must not block and must not throw: the table cannot give an exception back to a thread that has already returned.
+
+**The limits of this version.**
+
+- Rows are never removed, and a table holds at most `options::capacity` rows (allocated 64 at a time, as they are needed).
+- A snapshot is exact row by row, not one instant across rows.
+- A change that finds its row held allocates one small node; a row that is not trivially copyable allocates a copy at each update.
+- Deriving a row again publishes it even when nothing came out different, so a listener can be told of a change with no cell that differs, and `merge` treats that row as changed.
+- Listeners run on the writing thread. A slow one (a UI) should hand the change to a queue of its own; a conflating feed for that is not built yet.
+- `concurrent_table` does not move. A benchmark against a mutex and a `std::unordered_map` is not written yet.
+
+**How it is tested.** 9 tests in the main suite for the table and 5 for the row contract, as C++20:
+
+- Rows put in, found, and updated by handle, key, compile-time cell, run-time value and typed cell, the rest of the row derived each time.
+- A change to the parameters derives every row; a row that arrives afterwards is derived with what is current.
+- A listener is given each change before and after, cell by cell and in order, and may change the row again.
+- Every kind of row: a tuple, an array, a vector, a struct with strings, a run-time row, an object of fields.
+- Six writers on every row, a currency changing 300 times and a reader: 360,000 updates, none lost, no row torn or stale.
+- Eight writers on one row: every change applied once, and every publication told to the listener once.
+- A fetched table merged while a price arrives: the row that changed keeps what it has.
+- A table of sums that listens to a table of positions agrees with it after 80,000 updates and a currency change.
+- The row contract: each kind of row passes the one conformance kit, as itself and behind the interface, and a row that truncates, changes when refusing, writes a neighbour, repeats a name or answers past the end is caught.
 
 ## Hazard pointers (`concurrent/hazard_pointer.hpp`)
 
@@ -1741,6 +1843,7 @@ Working programs, not snippets. Each builds and runs with one make target, and m
 | [collective_demo](demos/collective_demo.cpp) | `make demo-collective` | [collectives over TCP](#collectives-over-tcp-netcollectivehpp) as data-parallel training uses them: four processes connect a full mesh, broadcast rank 0's weights and run five steps of allreduce and SGD; every rank checks every sum against the sequential rank-order reference, bit for bit, and the weights stay identical everywhere. `collective_demo rank R host:port,...` runs one rank of a real job. C++20 and POSIX |
 | [eventual_demo](demos/eventual_demo.cpp) | `make demo-eventual` | [`eventual` and `nonblocking`](#eventual-and-nonblocking-concurrenteventualhpp) eight ways: three blocking functions composed in microseconds on a pool, on a `std::thread` per call and through `std::async`; a report built from three lookups that the wrapper runs side by side (194 ms where one after another is 400 ms); the same report when a lookup fails, where the functions after it are never called; a call waiting on a hundred others on a pool of one thread; and a report with 300 ms to finish and a lookup that takes 5 seconds, where the waiter is released at the deadline and the lookup sees its stop token; one example of every kind of callable; and snicholls-core's `overloaded`, `first_match` and combinators, with one sum composed six ways and the calls each makes on the pool counted; and `on_error`, `finally` and `attempt` on blocking code that opens a connection and throws half way, with every connection closed. It fails if an answer is wrong, something ran that should not have, or composing took the time of the work |
 | [try_catch_finally_demo](demos/try_catch_finally_demo.cpp) | `make demo-try-catch-finally` | [`on_error`, `finally` and `attempt`](#catching-and-cleaning-up-on_error-finally-attempt) on blocking code that throws: a `try` block and a guard's destructor around a call that has not happened, which catch and guard nothing; eight things thrown (two families of exception, `std::bad_alloc`, an enum, an `int`) at five handlers, and which handler each reaches; a handler that translates, one that rethrows with a bare `throw;`, one that retries; `finally` once after a value, a failure, a handled failure, a handler that throws, a cancellation and a deadline; a transfer of three steps, any of which may fail, settled or given back from whatever state it was left in; an attempt nested in an attempt; a deadline caught and answered from a cache; snicholls-core's `result` errors handled by the same handlers, with `overloaded` and `nonblocking_overloaded`; and 3,000 calls at once failing five ways, each cleaned up exactly once. It fails if a failure reaches the wrong handler or clean-up runs other than once |
+| [portfolio_table_demo](demos/portfolio_table_demo.cpp) | `make demo-portfolio-table` | [`concurrent_table`](#a-table-that-never-blocks-concurrentconcurrent_tablehpp) as a multi-currency portfolio: an FX matrix whose rows are arrays, where one tick is a row update and a column update at once; 2,000 positions with bid, ask, last, entry price, profit in the security's currency and the portfolio's, a hedge against a benchmark; a table by currency and a risk table that listen; quote and FX feeds as signals; what a listener is told, cell by cell; ticks a second and the latency of each update; column updates; a fetch merged while quotes arrive; and four quote threads, an FX thread, a hedge thread and a reader at once. It fails if an update is lost, a row is torn, or a table disagrees with the one it listens to |
 | [lz_tree_demo](demos/lz_tree_demo.cpp) | `make demo-lz-tree` | one Lempel-Ziv (LZ78) tree of 24 MB of text built by up to 16 threads at once. The function that parses a fragment is an ordinary loop; [`nonblocking`](#eventual-and-nonblocking-concurrenteventualhpp) runs it on every fragment and merges the parts in pairs. Readers take no lock; two threads meet only when both add a branch to the same node at the same moment, which was 0.0003% to 0.004% of branches. On one thread it builds exactly the plain tree, at the plain tree's speed. It fails if a tree is wrong or threads met on more than 1% of branches |
 | [hazard_pointer_demo](demos/hazard_pointer_demo.cpp) | `make demo-hazard` | [hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp) eight ways, each with its throughput: a routing table replaced 5,000 times under four readers that never block; a pipeline of two lock-free queues and a buffer pool, held in a plain struct that is built in one place and moved to where it runs; the same workload with each thread reclaiming for itself and with a dedicated reclaimer thread; a hazard pointer made on one thread and handed to another; a session table (`lock_free_hash_map`) that grows from 16 buckets to 16,384 while four threads serve requests from it; one side of an order book (`harris_michael_list`) walked in price order while levels come and go; and settings behind `moveable_atomic_unique_ptr` and `moveable_atomic_shared_ptr`, read by four threads while two replace them; and a timer queue (`lock_free_skip_list`) that four threads schedule into and cancel from while one fires whatever is due next. It fails if a reader sees a freed table, a job is lost or repeated, a session or a price level that should be there is missed, or anything retired is left unreclaimed |
 | [time_master_demo](demos/time_master_demo.cpp) | `make demo-timemaster` | a production periodic-event scheduler (TimeMaster) rebuilt on [`event_loop`](#event_loop) in ~60 lines: closures at intervals, add-while-running from any thread, cancel by id, drift-free *and* burst-free cadence asserted, teardown measured in microseconds — and the whole scheduler is a moveable value, which its Boost.Asio ancestor never was |

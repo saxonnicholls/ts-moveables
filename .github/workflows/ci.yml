@@ -160,6 +160,11 @@ jobs:
       - name: Try, catch, finally demo
         run: make demo-try-catch-finally CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
+      # concurrent_table (its tests run in the main suite): a multi-currency portfolio as four tables that listen to
+      # each other; checks that no update is lost, no row is torn, and every table agrees with the one it listens to
+      - name: Portfolio table demo
+        run: make demo-portfolio-table CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
+
       # One Lempel-Ziv tree built by many threads through nonblocking(): checks the tree, and that threads met on
       # fewer than one in a hundred of the branches they added
       - name: Lempel-Ziv tree demo

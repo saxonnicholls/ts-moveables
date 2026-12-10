@@ -9,6 +9,28 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+### Added
+
+- **`concurrent_table<Row, Key, Params>`** (`concurrent/concurrent_table.hpp`, C++20 with snicholls-core; not in the
+  single header): a table any thread may update, read and listen to, where nobody waits.
+  - **Row updates:** a writer takes the row with one compare-exchange; one that finds it held leaves its change for
+    the holder and returns, and changes that meet are derived and published together.
+  - **Column updates:** what every row depends on is the table's parameters; changing them derives every row again
+    through each row's own gate. `update_each` changes a column row by row.
+  - **Readers** copy a row and check a sequence number, and write nothing.
+  - **Listeners:** `on_change` gives each change before and after, cell by cell, in order for each row; `link` makes
+    a table listen to a table; `snapshot` and `for_each` give the whole state; `mark` and `merge` take a fetched
+    table without undoing what arrived meanwhile.
+  - **Rows:** a struct, a tuple, an array, a vector, an object of another library, or a row shaped at run time,
+    through the new row contract: `concepts/table_row.hpp` and its interface twin `interfaces/table_row.hpp`, with
+    `table_row_adapter`, `any_table_row` and one conformance kit. Cells are reached at compile time (`row_cell<I>`),
+    at run time as values (`row_get`, `row_set`, which refuses what a column cannot hold exactly) and as the typed
+    cell itself with an overloaded set (`row_visit`).
+  - **Cost** (`make demo-portfolio-table`, a row of 18 columns): a quote by handle 49 ns, by key 70 ns, a read 6 ns;
+    a column update 150 ns a row with two listening tables.
+  - 14 tests; `make demo-portfolio-table` in CI. Not done: removing rows, a conflating feed for slow listeners, a
+    moveable form, a benchmark against a mutex and a map.
+
 ## [1.15.0] — 2026-12-11
 
 ### Added

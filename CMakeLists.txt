@@ -91,17 +91,20 @@ if(TS_MOVEABLES_BUILD_TESTS)
         tests/tests_hazard_pointer.cpp
         tests/tests_hazard_structures.cpp
         tests/tests_atomic_smart_ptr.cpp
+        tests/tests_concurrent_table.cpp
         tests/tests_eventual.cpp
         tests/concepts/transport_delegate_test.cpp
         tests/concepts/hazard_reclamation_test.cpp
         tests/concepts/protocol_delegate_test.cpp
         tests/concepts/ws_extension_test.cpp
         tests/concepts/loop_clock_test.cpp
+        tests/concepts/table_row_test.cpp
         tests/interfaces/transport_delegate_test.cpp
         tests/interfaces/hazard_reclamation_test.cpp
         tests/interfaces/protocol_delegate_test.cpp
         tests/interfaces/ws_extension_test.cpp
-        tests/interfaces/loop_clock_test.cpp)
+        tests/interfaces/loop_clock_test.cpp
+        tests/interfaces/table_row_test.cpp)
     target_link_libraries(ts_moveables_tests PRIVATE snicholls::ts_moveables)
     if(MSVC)
         # tests_eventual.cpp instantiates more templates than an object file's default section limit holds (C1128)

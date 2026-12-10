@@ -9,6 +9,7 @@
 #   make demo    build and run the demo (same code as the Xcode target)
 #   make demo-eventual  blocking functions called without blocking: composition, a report, errors, a pool of one
 #   make demo-try-catch-finally  catch and finally for calls that have not happened yet: every kind of failure
+#   make demo-portfolio-table    a multi-currency portfolio as tables that never block; ticks a second, latency
 #   make demo-lz-tree   one Lempel-Ziv tree built by many threads, from a function that knows nothing of threads
 #   make demo-hazard  hazard pointers: a table replaced under readers, a pipeline, a session table, an order book
 #   make demo-remote  remote execution: client and workers over loopback (C++20, POSIX)
@@ -497,6 +498,16 @@ build/try_catch_finally_demo: demos/try_catch_finally_demo.cpp $(HEADERS) | buil
 demo-try-catch-finally: build/try_catch_finally_demo
 	./build/try_catch_finally_demo
 
+# concurrent_table (concurrent/concurrent_table.hpp): a table any thread updates and nobody waits for. Its tests are
+# in the main suite. The demo is a multi-currency portfolio as four tables that listen to each other, fed by signals;
+# it measures ticks a second and the latency of each update, and verifies every number. C++20, with snicholls-core.
+build/portfolio_table_demo: demos/portfolio_table_demo.cpp $(HEADERS) | build
+	$(CXX) $(CORE_INC) -ITSMoveables -std=c++20 -Wall -Wextra -pedantic -O2 $(EXTRA_FLAGS) -pthread \
+	    demos/portfolio_table_demo.cpp -o $@ $(LDLIBS)
+
+demo-portfolio-table: build/portfolio_table_demo
+	./build/portfolio_table_demo
+
 # One Lempel-Ziv tree built by many threads at once: the function that parses a fragment is an ordinary loop, and
 # nonblocking() runs it on every fragment. Verifies the tree, and counts how often two threads met at one node.
 build/lz_tree_demo: demos/lz_tree_demo.cpp $(HEADERS) | build
@@ -672,5 +683,5 @@ check: check-msvc check-tests check-version
 clean:
 	rm -rf build
 
-.PHONY: demo-try-catch-finally
+.PHONY: demo-try-catch-finally demo-portfolio-table
 .PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard bench-hazard-docker demo-eventual demo-lz-tree bench-eventual test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean
