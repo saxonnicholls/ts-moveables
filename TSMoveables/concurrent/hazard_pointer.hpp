@@ -77,10 +77,10 @@
 //    - The reader's barrier. Publishing a slot must be ordered before re-reading the source, a store-load barrier
 //      on every protect. Where the operating system can impose that barrier on all threads from outside
 //      (membarrier(2) PRIVATE_EXPEDITED on Linux 4.14+, FlushProcessWriteBuffers on Windows) the reader does a
-//      plain store, and the reclaimer pays, once per scan. macOS and the BSDs have no such call, and Linux may
-//      refuse it (an old kernel, a sandbox): there the reader's store and re-read are seq_cst. The choice is made
-//      once per process; hazard_asymmetric() says which. If a registered barrier later fails, the scan is skipped:
-//      nothing is reclaimed and nothing is unsafe.
+//      plain store, and the reclaimer pays, once per scan. macOS and the BSDs have no such call: there the
+//      reader's store and re-read are seq_cst. Which it is, is fixed when the library is compiled wherever the
+//      platform allows, so the reader does not ask (hazard_barrier.hpp); hazard_asymmetric() says which. If the
+//      barrier call fails, the scan is skipped: nothing is reclaimed and nothing is unsafe.
 //    - No slot search. A thread's block is taken once per domain and found again through thread_local storage;
 //      a thread that exits clears it, hands its unreclaimed nodes to the domain and leaves the block for the next
 //      thread. Blocks are cache-line aligned, so two threads' slots never share a line.
@@ -339,6 +339,17 @@ namespace snicholls
                 std::atomic<bool> active_{true};
                 const bool asymmetric_;
 
+                // A constant where the platform fixes the barrier (hazard_barrier.hpp): then the reader's path
+                // has no test in it
+                bool asymmetric() const noexcept
+                {
+#if defined(TS_MOVEABLES_HAZARD_ASYMMETRIC)
+                    return TS_MOVEABLES_HAZARD_ASYMMETRIC != 0;
+#else
+                    return asymmetric_;
+#endif
+                }
+
                 explicit thread_slots(engine* home) noexcept : home_(home), asymmetric_(hazard_asymmetric())
                 {
                     for (auto& s : slot_)
@@ -351,7 +362,7 @@ namespace snicholls
 
                 // Publishes p in slot i. The caller then confirms p is still reachable before using it; protect
                 // does both. For sources protect cannot read (a marked pointer, a field of a protected node).
-                void set(std::size_t i, T* p) noexcept { publish(slot_[i], p, asymmetric_); }
+                void set(std::size_t i, T* p) noexcept { publish(slot_[i], p, asymmetric()); }
 
                 // The value of src, safe to dereference until slot i is cleared or set again
                 T* protect(std::size_t i, const std::atomic<T*>& src) noexcept
@@ -359,7 +370,7 @@ namespace snicholls
                     T* p = src.load(std::memory_order_acquire);
                     for (;;) {
                         set(i, p);
-                        T* again = src.load(reread(asymmetric_));
+                        T* again = src.load(reread(asymmetric()));
                         if (again == p)
                             return p;
                         p = again;
@@ -371,7 +382,7 @@ namespace snicholls
                 bool try_protect(std::size_t i, T*& p, const std::atomic<T*>& src) noexcept
                 {
                     set(i, p);
-                    T* again = src.load(reread(asymmetric_));
+                    T* again = src.load(reread(asymmetric()));
                     if (again == p)
                         return true;
                     clear(i);
@@ -511,7 +522,14 @@ namespace snicholls
                 reclaim_chain(handed_.exchange(nullptr, std::memory_order_acq_rel));
             }
 
-            bool asymmetric() const noexcept { return asymmetric_; }
+            bool asymmetric() const noexcept
+            {
+#if defined(TS_MOVEABLES_HAZARD_ASYMMETRIC)
+                return TS_MOVEABLES_HAZARD_ASYMMETRIC != 0;
+#else
+                return asymmetric_;
+#endif
+            }
             std::size_t threads() const noexcept { return block_count_.load(std::memory_order_relaxed); }
             std::size_t slots() const noexcept { return slot_count_.load(std::memory_order_relaxed); }
             const Reclaim& reclaim() const noexcept { return reclaim_; }
@@ -696,7 +714,7 @@ namespace snicholls
                     }
                 if (me.retired_ == nullptr)
                     return;
-                if (asymmetric_ && !heavy_barrier())
+                if (asymmetric() && !heavy_barrier())
                     return;                                     // no barrier, no proof: keep everything
 
                 // The slots that hold something, as integers: a slot may still hold the address of a node

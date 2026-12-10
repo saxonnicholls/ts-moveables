@@ -20,6 +20,7 @@
 //
 //      make bench-hazard                   (Boost is used when its headers are found)
 //      make bench-hazard HAZARD_FOLLY=1    (adds Folly; needs libfolly)
+//      make bench-hazard-docker            (Linux, with Folly and libcds, in docker/hazard-bench's image)
 //
 //  Prints Markdown tables. The first line says which reader barrier this process got (concurrent/hazard_pointer.hpp).
 //
@@ -61,14 +62,40 @@
 #endif
 #endif
 #if defined(TS_BENCH_FOLLY)
+#include <folly/ConcurrentSkipList.h>
+#include <folly/concurrency/ConcurrentHashMap.h>
 #include <folly/concurrency/UnboundedQueue.h>
 #include <folly/synchronization/Hazptr.h>
+#endif
+#if defined(TS_BENCH_CDS)
+#include <cds/container/michael_list_hp.h>
+#include <cds/container/msqueue.h>
+#include <cds/container/skip_list_map_hp.h>
+#include <cds/container/split_list_map.h>
+#include <cds/container/treiber_stack.h>
+#include <cds/gc/hp.h>
+#include <cds/init.h>
 #endif
 
 using namespace snicholls;
 using clock_type = std::chrono::steady_clock;
 
 namespace {
+
+#if defined(TS_BENCH_CDS)
+// libcds wants each thread attached to its hazard pointer scheme before it touches a container, and detached
+// when it ends. The benchmark's threads are made by code that knows nothing of libcds, so each adapter call
+// touches this: one thread_local test once the thread is attached.
+struct cds_thread {
+    cds_thread() { cds::threading::Manager::attachThread(); }
+    ~cds_thread() { cds::threading::Manager::detachThread(); }
+    static void attach()
+    {
+        thread_local cds_thread attached;
+        (void)attached;
+    }
+};
+#endif
 
 double seconds_since(clock_type::time_point t0)
 {
@@ -452,6 +479,35 @@ struct folly_queue {
 };
 #endif
 
+#if defined(TS_BENCH_CDS)
+struct cds_queue {
+    cds::container::MSQueue<cds::gc::HP, int> q;
+    void push(int v)
+    {
+        cds_thread::attach();
+        q.enqueue(v);
+    }
+    bool pop(int& out)
+    {
+        cds_thread::attach();
+        return q.dequeue(out);
+    }
+};
+struct cds_stack {
+    cds::container::TreiberStack<cds::gc::HP, int> s;
+    void push(int v)
+    {
+        cds_thread::attach();
+        s.push(v);
+    }
+    bool pop(int& out)
+    {
+        cds_thread::attach();
+        return s.pop(out);
+    }
+};
+#endif
+
 template <typename Adapter>
 void transfer_row(const char* name)
 {
@@ -573,6 +629,73 @@ struct boost_map {
 };
 #endif
 
+#if defined(TS_BENCH_FOLLY)
+struct folly_hash_map {
+    folly::ConcurrentHashMap<std::uint64_t, std::uint64_t> m;
+    bool find(std::uint64_t k, std::uint64_t& v)
+    {
+        const auto it = m.find(k);
+        if (it == m.cend())
+            return false;
+        v = it->second;
+        return true;
+    }
+    void insert(std::uint64_t k, std::uint64_t v) { m.insert(k, v); }
+    void erase(std::uint64_t k) { m.erase(k); }
+};
+// A set, not a map: Folly's skip list holds keys only. An Accessor is taken for each operation, which is how a
+// call site that does not own a thread would use it.
+struct folly_skip_list {
+    using list = folly::ConcurrentSkipList<std::uint64_t>;
+    std::shared_ptr<list> m = list::createInstance(16);
+    bool find(std::uint64_t k, std::uint64_t& v)
+    {
+        list::Accessor a(m);
+        if (!a.contains(k))
+            return false;
+        v = k;
+        return true;
+    }
+    void insert(std::uint64_t k, std::uint64_t) { list::Accessor(m).insert(k); }
+    void erase(std::uint64_t k) { list::Accessor(m).erase(k); }
+};
+#endif
+#if defined(TS_BENCH_CDS)
+struct cds_split_list_traits : cds::container::split_list::traits {
+    typedef cds::container::michael_list_tag ordered_list;
+    typedef std::hash<std::uint64_t> hash;
+    struct ordered_list_traits : cds::container::michael_list::traits {
+        typedef std::less<std::uint64_t> less;
+    };
+};
+struct cds_skip_list_traits : cds::container::skip_list::traits {
+    typedef std::less<std::uint64_t> less;
+};
+template <typename Map>
+struct cds_map {
+    Map m;
+    bool find(std::uint64_t k, std::uint64_t& v)
+    {
+        cds_thread::attach();
+        return m.find(k, [&](typename Map::value_type& item) { v = item.second; });
+    }
+    void insert(std::uint64_t k, std::uint64_t v)
+    {
+        cds_thread::attach();
+        m.insert(k, v);
+    }
+    void erase(std::uint64_t k)
+    {
+        cds_thread::attach();
+        m.erase(k);
+    }
+};
+using cds_split_list =
+    cds_map<cds::container::SplitListMap<cds::gc::HP, std::uint64_t, std::uint64_t, cds_split_list_traits>>;
+using cds_skip_list =
+    cds_map<cds::container::SkipListMap<cds::gc::HP, std::uint64_t, std::uint64_t, cds_skip_list_traits>>;
+#endif
+
 template <typename Adapter>
 void map_row(const char* name, unsigned read_percent)
 {
@@ -593,9 +716,21 @@ void map_table(unsigned read_percent)
 #if defined(TS_BENCH_BOOST_MAP)
     map_row<boost_map>("`boost::concurrent_flat_map`", read_percent);
 #endif
+#if defined(TS_BENCH_FOLLY)
+    map_row<folly_hash_map>("`folly::ConcurrentHashMap`", read_percent);
+#endif
+#if defined(TS_BENCH_CDS)
+    map_row<cds_split_list>("`cds::container::SplitListMap` (hazard pointers)", read_percent);
+#endif
     map_row<shared_mutex_map>("`std::shared_mutex` + `std::unordered_map`", read_percent);
     map_row<mutex_map>("`std::mutex` + `std::unordered_map`", read_percent);
     map_row<our_skip_list>("`lock_free_skip_list` (ordered)", read_percent);
+#if defined(TS_BENCH_FOLLY)
+    map_row<folly_skip_list>("`folly::ConcurrentSkipList` (ordered, a set)", read_percent);
+#endif
+#if defined(TS_BENCH_CDS)
+    map_row<cds_skip_list>("`cds::container::SkipListMap` (ordered, hazard pointers)", read_percent);
+#endif
     map_row<shared_mutex_ordered_map>("`std::shared_mutex` + `std::map` (ordered)", read_percent);
     map_row<mutex_ordered_map>("`std::mutex` + `std::map` (ordered)", read_percent);
 }
@@ -604,6 +739,13 @@ void map_table(unsigned read_percent)
 
 int main()
 {
+#if defined(TS_BENCH_CDS)
+    // libcds: the library, its hazard pointer scheme (slots per thread enough for its skip list, and threads
+    // enough for a benchmark that makes and ends many), and this thread
+    cds::Initialize();
+    cds::gc::HP cds_hazard_pointers(128, 256);
+    cds_thread::attach();
+#endif
     std::printf("Reader barrier: %s. %u hardware threads.\n\n",
                 hazard_asymmetric() ? "asymmetric (a plain store; the reclaimer imposes the barrier)"
                                     : "symmetric (a seq_cst store per protect)",
@@ -639,6 +781,9 @@ int main()
 #if defined(TS_BENCH_FOLLY)
     transfer_row<folly_queue>("`folly::UMPMCQueue`");
 #endif
+#if defined(TS_BENCH_CDS)
+    transfer_row<cds_queue>("`cds::container::MSQueue` (hazard pointers)");
+#endif
     transfer_row<mutex_deque>("`std::mutex` + `std::deque`");
 
     std::printf("\nStack, millions of elements per second (%d elements):\n\n", total_items);
@@ -647,6 +792,9 @@ int main()
     transfer_row<ours<treiber_stack<int, hazard_static<>>>>("`treiber_stack` (static domain)");
 #if defined(TS_BENCH_BOOST)
     transfer_row<boost_stack>("`boost::lockfree::stack`");
+#endif
+#if defined(TS_BENCH_CDS)
+    transfer_row<cds_stack>("`cds::container::TreiberStack` (hazard pointers)");
 #endif
     transfer_row<mutex_vector>("`std::mutex` + `std::vector`");
 

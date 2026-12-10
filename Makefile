@@ -495,6 +495,12 @@ build/hazard_bench: benchmarks/hazard_bench.cpp $(HEADERS) benchmarks/third_part
 bench-hazard: build/hazard_bench
 	./build/hazard_bench
 
+# The same benchmark on Linux with Folly and libcds beside it, in the image docker/hazard-bench/Dockerfile derives
+# from tooling's Ubuntu 24.04 image (built on first use: Folly takes several minutes). Benchmark only: the library
+# depends on neither.
+bench-hazard-docker:
+	benchmarks/hazard_bench_docker.sh
+
 # Byte-level BPE (demos/tokenizer): C++20, like the remote demo. Needs a data
 # directory from scripts/tokenizer/prepare.py (Python, with tiktoken and
 # rustbpe), so it is not in the self-verifying set CI runs:
@@ -627,4 +633,4 @@ check: check-msvc check-tests check-version
 clean:
 	rm -rf build
 
-.PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean
+.PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard bench-hazard-docker test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean
