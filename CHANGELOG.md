@@ -9,6 +9,8 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.15.0] — 2026-12-11
+
 ### Added
 
 - **`on_error`, `finally` and `attempt`: try, catch and finally for calls that have not happened yet**
