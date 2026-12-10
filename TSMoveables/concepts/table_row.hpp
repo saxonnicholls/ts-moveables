@@ -47,7 +47,7 @@
 //                                to one when Row is a reference
 //    any_table_row               interface to concept: a copyable value holding a table_row. It is itself a row.
 //
-//  A row type of another library (a crtp object, whose columns are the leaves of its fields) joins by specialising
+//  A row type of another library (an object whose columns are the leaves of its fields) joins by specialising
 //  table_row_traits, where that library is; table_row_custom<Row> = true takes it out of the built-in rules if it
 //  would also match one of them. A specialisation has:
 //
