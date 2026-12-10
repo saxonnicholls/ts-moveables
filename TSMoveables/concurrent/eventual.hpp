@@ -59,6 +59,7 @@
 #define ts_moveables_eventual_hpp
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
@@ -68,11 +69,23 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <thread>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#if defined(__has_include)
+#if __has_include(<version>)
+#include <version>
+#endif
+#endif
+#if defined(__cpp_lib_jthread)
+#include <stop_token>
+#endif
+
+#include "../event/clock.hpp"
 
 namespace snicholls
 {
@@ -82,6 +95,8 @@ namespace snicholls
     class eventual_source;
     template <typename Executor, typename F>
     class nonblocking_function;
+    template <typename Executor>
+    class eventual_scope;
 
     namespace eventual_detail
     {
@@ -89,8 +104,13 @@ namespace snicholls
         template <typename T>
         using stored = std::conditional_t<std::is_void_v<T>, unit, T>;
 
-        // Where a call is: waiting for arguments, handed to its executor, being run, finished
-        enum : int { pending, ready, running, done };
+        // Where a call is: waiting for arguments, being handed to its executor, handed over, being run, finished.
+        //
+        // `launching` is there for the executor's sake. A waiter may run a call that is `ready`, and when it
+        // has, the caller has the answer and may destroy the executor. So the executor is entered while the
+        // call is `launching`, which no waiter can claim: nothing of ours touches an executor after a call
+        // made through it can be seen to have finished.
+        enum : int { pending, launching, ready, running, done };
 
         // What every eventual shares with the calls that wait for it
         struct state_base {
@@ -141,34 +161,79 @@ namespace snicholls
             }
 
             // One argument has arrived, or the call has been set up. After the last of these the call goes to
-            // its executor; or, if an argument failed, it is not made and carries that failure on.
+            // its executor; or, if an argument failed, it is not made and carries that failure on. If the call
+            // was abandoned meanwhile (a scope was cancelled), there is nothing left to do.
             void arrived()
             {
                 if (outstanding.fetch_sub(1, std::memory_order_acq_rel) != 1)
                     return;
-                for (const auto& need : needs)
-                    if (need->error != nullptr) {
-                        work = nullptr;
-                        launch = nullptr;
-                        fail(need->error);
-                        return;
-                    }
-                auto go = std::move(launch);
-                launch = nullptr;
+                std::exception_ptr failed;
+                std::function<void()> go, dropped;
                 {
+                    // Under the lock: a scope may be giving this call up at this moment, which empties `needs`
                     std::lock_guard<std::mutex> lock(mutex);
-                    phase.store(ready, std::memory_order_release);
+                    for (const auto& need : needs)
+                        if (need->error != nullptr) {
+                            failed = need->error;
+                            break;
+                        }
+                    int expected = pending;
+                    if (!phase.compare_exchange_strong(expected, failed != nullptr ? running : launching,
+                                                       std::memory_order_acq_rel))
+                        return;                     // given up meanwhile
+                    go.swap(launch);
+                    if (failed != nullptr)
+                        dropped.swap(work);
                 }
-                changed.notify_all();
+                if (failed != nullptr) {
+                    fail(failed);                   // an argument failed: the call is not made
+                    return;
+                }
                 try {
-                    go();
+                    go();                           // into the executor, before any waiter can run the call
                 } catch (...) {
-                    // The executor refused it. A waiter may have run it already; if not, it fails with this.
-                    if (claim()) {
-                        work = nullptr;
+                    // The executor refused it: it fails with this
+                    int expected = launching;
+                    if (phase.compare_exchange_strong(expected, running, std::memory_order_acq_rel)) {
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            work = nullptr;
+                        }
                         fail(std::current_exception());
                     }
+                    return;
                 }
+                {
+                    // Now a waiter may run it too. If the executor already has, this changes nothing.
+                    std::lock_guard<std::mutex> lock(mutex);
+                    int expected = launching;
+                    phase.compare_exchange_strong(expected, ready, std::memory_order_acq_rel);
+                }
+                changed.notify_all();
+            }
+
+            // Gives up a call that has not started: it fails with e, now, and is never made. False if it is
+            // running or finished, which nothing can undo.
+            bool abandon(const std::exception_ptr& e)
+            {
+                bool mine = false;
+                for (int from : {pending, launching, ready}) {
+                    int expected = from;
+                    if (phase.compare_exchange_strong(expected, running, std::memory_order_acq_rel)) {
+                        mine = true;
+                        break;
+                    }
+                }
+                if (!mine)
+                    return false;
+                std::function<void()> dropped_work, dropped_launch;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    dropped_work.swap(work);
+                    dropped_launch.swap(launch);
+                }
+                fail(e);
+                return true;
             }
 
             bool claim() noexcept
@@ -178,21 +243,76 @@ namespace snicholls
             }
             void run_claimed()
             {
-                auto call = std::move(work);
-                work = nullptr;
+                std::function<void()> call;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    call.swap(work);
+                }
                 call();                             // stores the value or the error, and finishes
             }
-            // What the executor runs. Nothing, if a waiter ran the call first.
+
+            // Waits, and only waits: a timed wait must be able to return on time, so it runs nothing itself
+            template <typename Clock, typename Duration>
+            bool wait_until(const std::chrono::time_point<Clock, Duration>& when)
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                return changed.wait_until(lock, when, [&] { return phase.load(std::memory_order_acquire) == done; });
+            }
+            // What the executor runs. Nothing, if a waiter ran the call first, or it was given up. The executor
+            // may get here before the thread that handed the call over has marked it ready.
             void run_if_ready()
             {
-                if (claim())
-                    run_claimed();
+                // One look, then the exchange from what was seen: two separate attempts, `ready` and then
+                // `launching`, would both miss a call that went from the second to the first between them, and
+                // the call would never be made
+                int now = phase.load(std::memory_order_acquire);
+                while (now == launching || now == ready)
+                    if (phase.compare_exchange_weak(now, running, std::memory_order_acq_rel)) {
+                        run_claimed();
+                        return;
+                    }
             }
 
-            // Returns when this is done. A call that has not started is run here; one still waiting for
-            // arguments has those settled first; only a call another thread is running is waited for.
+            // Runs, on this thread, whatever this call still needs that can be run now: the call itself if it has
+            // not started, else the same for each thing it is waiting for. Waits for nothing. True if it ran
+            // anything, in which case there may now be more that can be run.
+            bool help()
+            {
+                const int now = phase.load(std::memory_order_acquire);
+                if (now == ready) {
+                    if (!claim())
+                        return false;
+                    run_claimed();
+                    return true;
+                }
+                bool ran = false;
+                if (now == pending) {
+                    std::vector<std::shared_ptr<state_base>> mine;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        mine = needs;
+                    }
+                    for (auto& need : mine)
+                        ran = need->help() || ran;
+                    // If that delivered this call's last argument, it is runnable now: run it on the way back
+                    // up, so that one pass down a chain runs the whole chain
+                    if (ran && claim())
+                        run_claimed();
+                }
+                return ran;
+            }
+
+            // Returns when this is done. A call that has not started is run here, and what it waits for is
+            // helped along first; only a call another thread is running, or a value that must come from
+            // elsewhere, is waited for.
+            //
+            // The waiter sleeps on this call and no other, so that giving this call up wakes it, whatever its
+            // arguments are doing. While this call waits for arguments it looks again, a few times at once and then
+            // every millisecond, in case one of them has become runnable and this thread could run it (it may be
+            // the only one that can: the pool's own).
             void settle()
             {
+                unsigned idle = 0;                  // looks that found nothing to run, in a row
                 for (;;) {
                     const int now = phase.load(std::memory_order_acquire);
                     if (now == done)
@@ -203,20 +323,172 @@ namespace snicholls
                         continue;
                     }
                     if (now == pending) {
-                        std::vector<std::shared_ptr<state_base>> mine;
-                        {
-                            std::lock_guard<std::mutex> lock(mutex);
-                            mine = needs;
+                        if (help()) {
+                            idle = 0;
+                            continue;               // something ran: what it fed may be runnable now
                         }
-                        for (auto& need : mine)
-                            need->settle();
-                        // The last argument's arrival moves this on, on whichever thread delivered it
+                        // An argument is running on another thread, or comes from elsewhere. It is often
+                        // moments away, and then this thread can run the next call itself: look a few more
+                        // times before going to sleep.
+                        if (++idle < 64) {
+                            std::this_thread::yield();
+                            continue;
+                        }
                         std::unique_lock<std::mutex> lock(mutex);
-                        changed.wait(lock, [&] { return phase.load(std::memory_order_acquire) != pending; });
+                        changed.wait_for(lock, std::chrono::milliseconds(1),
+                                         [&] { return phase.load(std::memory_order_acquire) != pending; });
+                        continue;
+                    }
+                    if (now == launching) {
+                        std::this_thread::yield();  // a moment: it is on its way into the executor
                         continue;
                     }
                     std::unique_lock<std::mutex> lock(mutex);
                     changed.wait(lock, [&] { return phase.load(std::memory_order_acquire) == done; });
+                }
+            }
+        };
+
+        // What the calls made through one eventual_scope share: whether they have been told to stop, and why
+        struct scope_state {
+            enum : int { running_, cancelled_, timed_out_ };
+            std::atomic<int> stop{running_};
+            std::mutex mutex;
+            std::vector<std::weak_ptr<state_base>> calls;   // those that may still be given up
+            std::size_t prune_at = 64;
+#if defined(__cpp_lib_jthread)
+            std::stop_source standard;                      // for functions written to std::stop_token
+#endif
+            static std::exception_ptr reason(int why);
+
+            // A call made through the scope: remembered, so a stop can give it up; or given up at once
+            void adopt(const std::shared_ptr<state_base>& call)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    const int why = stop.load(std::memory_order_acquire);
+                    if (why == running_) {
+                        if (calls.size() >= prune_at) {
+                            std::size_t kept = 0;
+                            for (auto& c : calls)
+                                if (auto live = c.lock(); live != nullptr && !live->is_done())
+                                    calls[kept++] = std::move(c);
+                            calls.resize(kept);
+                            prune_at = kept * 2 > 64 ? kept * 2 : 64;
+                        }
+                        calls.push_back(call);
+                        return;
+                    }
+                }
+                call->abandon(reason(stop.load(std::memory_order_acquire)));
+            }
+
+            // Every call not yet started fails with the reason, now; later ones fail as they are made. A call
+            // already running is not interrupted: it can look at its token. The first request wins.
+            bool request(int why)
+            {
+                std::vector<std::weak_ptr<state_base>> mine;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    int expected = running_;
+                    if (!stop.compare_exchange_strong(expected, why, std::memory_order_acq_rel))
+                        return false;
+                    mine.swap(calls);
+                }
+#if defined(__cpp_lib_jthread)
+                standard.request_stop();
+#endif
+                const std::exception_ptr e = reason(why);
+                for (auto& c : mine)
+                    if (auto live = c.lock())
+                        live->abandon(e);
+                return true;
+            }
+        };
+
+        // Fires deadlines: one thread for the process, started by the first scope that has one, asleep until
+        // the nearest. Each deadline is on a loop_clock, which says how long to sleep for it and wakes this
+        // thread when its time is moved by hand.
+        class timekeeper {
+        public:
+            static timekeeper& instance()
+            {
+                static timekeeper* const one = new timekeeper();        // never destroyed: its thread outlives main
+                return *one;
+            }
+
+            void add(std::shared_ptr<loop_clock> clock, loop_clock::time_point when, std::weak_ptr<scope_state> scope,
+                     bool wake_from_clock)
+            {
+                if (wake_from_clock)
+                    clock->set_waker([this] { poke(); });
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    entries_.push_back(entry{std::move(clock), when, std::move(scope)});
+                    ++changes_;
+                }
+                wake_.notify_all();
+            }
+
+            void poke()
+            {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    ++changes_;
+                }
+                wake_.notify_all();
+            }
+
+        private:
+            struct entry {
+                std::shared_ptr<loop_clock> clock;
+                loop_clock::time_point when;
+                std::weak_ptr<scope_state> scope;
+            };
+            std::mutex mutex_;
+            std::condition_variable wake_;
+            std::vector<entry> entries_;
+            std::size_t changes_ = 0;
+
+            timekeeper() { std::thread([this] { run(); }).detach(); }
+
+            void run()
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                for (;;) {
+                    // Fire what is due, drop what is over, and find how long the rest can wait
+                    long long sleep_ms = -1;
+                    std::vector<std::shared_ptr<scope_state>> due;
+                    std::size_t kept = 0;
+                    for (auto& e : entries_) {
+                        auto scope = e.scope.lock();
+                        if (scope == nullptr || scope->stop.load(std::memory_order_acquire) != scope_state::running_)
+                            continue;
+                        if (e.clock->now() >= e.when) {
+                            due.push_back(std::move(scope));
+                            continue;
+                        }
+                        long long ms = e.clock->block_for(e.when);
+                        if (ms == 0)
+                            ms = 20;                // a clock moved by hand: it wakes us, and this is the backstop
+                        if (ms > 0 && (sleep_ms < 0 || ms < sleep_ms))
+                            sleep_ms = ms;
+                        entries_[kept++] = std::move(e);
+                    }
+                    entries_.resize(kept);
+                    if (!due.empty()) {
+                        lock.unlock();
+                        for (auto& scope : due)
+                            scope->request(scope_state::timed_out_);
+                        due.clear();
+                        lock.lock();
+                        continue;
+                    }
+                    const std::size_t seen = changes_;
+                    if (sleep_ms < 0)
+                        wake_.wait(lock, [&] { return changes_ != seen; });
+                    else
+                        wake_.wait_for(lock, std::chrono::milliseconds(sleep_ms), [&] { return changes_ != seen; });
                 }
             }
         };
@@ -418,6 +690,81 @@ namespace snicholls
             decltype(std::apply(std::declval<invoker<F>>(), std::tuple_cat(std::declval<Slots&>().refs()...)));
     } // namespace eventual_detail
 
+    // What get() throws for a call that was given up: its scope was cancelled before the call started
+    class eventual_cancelled : public std::runtime_error {
+    public:
+        eventual_cancelled() : std::runtime_error("snicholls::eventual: cancelled before it ran") {}
+        explicit eventual_cancelled(const char* what) : std::runtime_error(what) {}
+    };
+    // ... or its scope's deadline passed. A timeout is a cancellation, so catching eventual_cancelled catches both.
+    class eventual_timed_out : public eventual_cancelled {
+    public:
+        eventual_timed_out() : eventual_cancelled("snicholls::eventual: its deadline passed before it ran") {}
+    };
+
+    namespace eventual_detail
+    {
+        inline std::exception_ptr scope_state::reason(int why)
+        {
+            return why == timed_out_ ? std::make_exception_ptr(eventual_timed_out())
+                                     : std::make_exception_ptr(eventual_cancelled());
+        }
+    } // namespace eventual_detail
+
+    // What a function running inside an eventual_scope can ask: has the scope been told to stop? A function
+    // that takes one as its first parameter is given it, and can return early; one that does not is left to
+    // finish. Converts to std::stop_token where the standard library has it, so a function written to that
+    // works unchanged.
+    class eventual_stop_token {
+    public:
+        eventual_stop_token() noexcept = default;
+
+        // Whether the scope was cancelled, or its deadline has passed. False for a token from no scope.
+        bool stop_requested() const noexcept
+        {
+            return scope_ != nullptr &&
+                   scope_->stop.load(std::memory_order_acquire) != eventual_detail::scope_state::running_;
+        }
+        // Whether it was the deadline
+        bool timed_out() const noexcept
+        {
+            return scope_ != nullptr &&
+                   scope_->stop.load(std::memory_order_acquire) == eventual_detail::scope_state::timed_out_;
+        }
+#if defined(__cpp_lib_jthread)
+        operator std::stop_token() const { return scope_ != nullptr ? scope_->standard.get_token() : std::stop_token(); }
+#endif
+
+    private:
+        template <typename>
+        friend class eventual_scope;
+        explicit eventual_stop_token(std::shared_ptr<eventual_detail::scope_state> scope) noexcept : scope_(std::move(scope)) {}
+        std::shared_ptr<eventual_detail::scope_state> scope_;
+    };
+
+    namespace eventual_detail
+    {
+        // A function as a scope calls it: with the scope's token first, if the function takes one
+        template <typename F>
+        struct with_token {
+            F f;
+            eventual_stop_token token;
+
+            template <typename... A, std::enable_if_t<std::is_invocable_v<F&, eventual_stop_token, A...>, int> = 0>
+            decltype(auto) operator()(A&&... a)
+            {
+                return std::invoke(f, token, std::forward<A>(a)...);
+            }
+            template <typename... A, std::enable_if_t<!std::is_invocable_v<F&, eventual_stop_token, A...> &&
+                                                          std::is_invocable_v<F&, A...>,
+                                                      int> = 0>
+            decltype(auto) operator()(A&&... a)
+            {
+                return std::invoke(f, std::forward<A>(a)...);
+            }
+        };
+    } // namespace eventual_detail
+
     // A value that will exist: what a nonblocking function returns.
     //
     // A handle: copies share the one value, as copies of a shared_ptr do, and it moves and copies freely between
@@ -453,6 +800,20 @@ namespace snicholls
 
         // Returns when the value or the failure is there
         void wait() const { state_->settle(); }
+
+        // Waits no longer than that. True if the value or the failure is there. The work is not affected: it
+        // carries on, and a later get() still gets it (to stop the work, use an eventual_scope). Unlike wait(),
+        // a timed wait runs nothing itself, since it could not then promise to come back on time.
+        template <typename Rep, typename Period>
+        bool wait_for(const std::chrono::duration<Rep, Period>& within) const
+        {
+            return state_->wait_until(std::chrono::steady_clock::now() + within);
+        }
+        template <typename Clock, typename Duration>
+        bool wait_until(const std::chrono::time_point<Clock, Duration>& when) const
+        {
+            return state_->wait_until(when);
+        }
 
         // The value. Rethrows what the call threw, or what a call it depended on threw.
         template <typename U = T, std::enable_if_t<!std::is_void_v<U>, int> = 0>
@@ -560,6 +921,11 @@ namespace snicholls
     class nonblocking_function {
     public:
         nonblocking_function(Executor& executor, F f) : executor_(&executor), f_(std::move(f)) {}
+        // As made by an eventual_scope: its calls can be given up by the scope
+        nonblocking_function(Executor& executor, F f, std::shared_ptr<eventual_detail::scope_state> scope)
+            : executor_(&executor), f_(std::move(f)), scope_(std::move(scope))
+        {
+        }
 
         template <typename... Args>
         auto operator()(Args&&... args) const
@@ -602,6 +968,8 @@ namespace snicholls
             // Set up in full before anything else can reach it; then each argument reports in
             const auto needs = state->needs;
             state->outstanding.store(needs.size() + 1, std::memory_order_release);
+            if (scope_ != nullptr)
+                scope_->adopt(state);               // remembered; or, if the scope has stopped, given up here
             for (const auto& need : needs)
                 need->on_done([state] { state->arrived(); });
             state->arrived();
@@ -614,6 +982,7 @@ namespace snicholls
     private:
         Executor* executor_;
         F f_;
+        std::shared_ptr<eventual_detail::scope_state> scope_;
     };
 
     // Wraps a blocking function, once: the wrapper is called as the function is, and returns at once
@@ -622,6 +991,83 @@ namespace snicholls
     {
         return nonblocking_function<Executor, std::decay_t<F>>(executor, std::forward<F>(f));
     }
+
+    // A group of calls that can be stopped together, by hand or by a deadline.
+    //
+    //   eventual_scope scope(pool, 2s);                  // everything made through it has 2 seconds
+    //   auto find_   = scope.nonblocking(find_customer);
+    //   auto format_ = scope.nonblocking(format_report);
+    //   auto report  = format_(find_(id));
+    //   report.get();                                    // the report, or eventual_timed_out
+    //
+    // What stopping means. A blocking function that is already running cannot be stopped from outside: nothing
+    // in C++ can do that safely. So when a scope is cancelled, or its deadline passes:
+    //   - every call that has not started is given up. It is never made, and its eventual fails at once with
+    //     eventual_cancelled or eventual_timed_out, as does everything that depends on it;
+    //   - every call made through the scope afterwards fails the same way, at once;
+    //   - a call that is running finishes, and its result stands. It can stop early if it wants to: a function
+    //     whose first parameter is an eventual_stop_token (or, as C++20, a std::stop_token) is given the
+    //     scope's, and can look at it between steps.
+    // So a waiter is released on time, and no new work starts; what was already inside a blocking call is the
+    // one thing left to finish on its own.
+    //
+    // The deadline is measured on a loop_clock: real time unless you give one. A manual_clock makes a deadline
+    // pass when a test says so; a scaled_clock makes it pass at the speed of a replay. Deadlines are fired by one
+    // small thread shared by every scope in the process. A clock has one waker, which that thread takes: do not
+    // give a scope the clock a running event_loop is using. From a loop or a time_master, drive the scope
+    // instead: expire() is what a deadline calls, and any timer can call it.
+    //
+    //   tm.add_once(2s, [scope] { scope.expire(); });    // a time_master keeps the deadline
+    //
+    // A handle: copies stop the same calls. Destroying it stops nothing; the calls are values that outlive it.
+    // The executor must outlive the calls.
+    template <typename Executor>
+    class eventual_scope {
+    public:
+        // No deadline: stopped only by cancel() or expire()
+        explicit eventual_scope(Executor& executor)
+            : executor_(&executor), state_(std::make_shared<eventual_detail::scope_state>())
+        {
+        }
+        // Real time: `within` from now
+        template <typename Rep, typename Period>
+        eventual_scope(Executor& executor, const std::chrono::duration<Rep, Period>& within) : eventual_scope(executor)
+        {
+            auto clock = std::make_shared<steady_clock_source>();
+            const auto when = clock->now() + std::chrono::duration_cast<loop_clock::duration>(within);
+            eventual_detail::timekeeper::instance().add(std::move(clock), when, state_, false);
+        }
+        // `within` from now, as that clock tells the time
+        template <typename Rep, typename Period>
+        eventual_scope(Executor& executor, const std::chrono::duration<Rep, Period>& within,
+                       std::shared_ptr<loop_clock> clock)
+            : eventual_scope(executor)
+        {
+            const auto when = clock->now() + std::chrono::duration_cast<loop_clock::duration>(within);
+            eventual_detail::timekeeper::instance().add(std::move(clock), when, state_, true);
+        }
+
+        // Wraps a blocking function as nonblocking(executor, f) does, in this scope
+        template <typename F>
+        auto nonblocking(F&& f) const
+        {
+            using wrapped = eventual_detail::with_token<std::decay_t<F>>;
+            return nonblocking_function<Executor, wrapped>(*executor_, wrapped{std::forward<F>(f), token()}, state_);
+        }
+
+        // Stops the scope: see above. False if it had stopped already. From any thread.
+        bool cancel() const { return state_->request(eventual_detail::scope_state::cancelled_); }
+        // The same, as a deadline: what was given up fails with eventual_timed_out
+        bool expire() const { return state_->request(eventual_detail::scope_state::timed_out_); }
+
+        bool stop_requested() const noexcept { return token().stop_requested(); }
+        bool timed_out() const noexcept { return token().timed_out(); }
+        eventual_stop_token token() const noexcept { return eventual_stop_token(state_); }
+
+    private:
+        Executor* executor_;
+        std::shared_ptr<eventual_detail::scope_state> state_;
+    };
 
     template <typename T>
     template <typename Executor, typename F>

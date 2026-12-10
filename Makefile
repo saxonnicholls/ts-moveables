@@ -475,9 +475,11 @@ bench-random: build/random_bench
 	./build/random_bench
 
 # eventual and nonblocking (concurrent/eventual.hpp): blocking functions, called without blocking. The tests are in
-# the main suite. The demo is C++17 and verifies itself; the benchmark compares with std::async and std::future.
+# the main suite. The demo verifies itself. It is C++17 but for its last part, which composes with snicholls-core's
+# functional programming and needs C++20, so it is built as C++20. The benchmark compares with std::async and
+# std::future.
 build/eventual_demo: demos/eventual_demo.cpp $(HEADERS) | build
-	$(CXX) $(CORE_INC) -ITSMoveables -std=c++17 -Wall -Wextra -pedantic -O2 $(EXTRA_FLAGS) -pthread \
+	$(CXX) $(CORE_INC) -ITSMoveables -std=c++20 -Wall -Wextra -pedantic -O2 $(EXTRA_FLAGS) -pthread \
 	    demos/eventual_demo.cpp -o $@ $(LDLIBS)
 
 demo-eventual: build/eventual_demo

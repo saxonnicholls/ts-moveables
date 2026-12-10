@@ -4,7 +4,7 @@
 //
 //  Copyright 2010-2026 Saxon Herschel Nicholls
 //
-//  Thread Safe Moveables - blocking functions, called without blocking (concurrent/eventual.hpp), four ways:
+//  Thread Safe Moveables - blocking functions, called without blocking (concurrent/eventual.hpp), seven ways:
 //
 //    1. Three plain functions, one of them slow, composed as if they were instant. The composition returns in
 //       microseconds; the answer takes as long as the slow path and no longer. The same code on a thread pool,
@@ -16,6 +16,16 @@
 //       values and know nothing about results. The error passes straight down, and nothing after it is called.
 //    4. Waiting inside the pool. A function that calls another wrapped function and waits for it, on a pool of
 //       one thread: the wait runs the call it is waiting for, so nothing deadlocks.
+//    5. A deadline. The same kind of report with 300 ms to finish and a lookup that would take 5 seconds. The
+//       waiter is released at the deadline; what had not started is never called; the slow lookup, which takes a
+//       stop token, sees it and returns early. Then the same deadline kept by a clock the demo moves by hand.
+//    6. Anything that can be called. One example of each: a lambda, a generic lambda, a function, a function
+//       pointer, a struct, an overload set, a std::function, a member function, a member, and a function whose
+//       argument and answer can only be moved. The callable is kept as its own type and called directly.
+//    7. With snicholls-core's functional programming (when built as C++20). overloaded, first_match, compose,
+//       pipe, partial, bind and juxt make the function that is wrapped. Then one sum composed every way there
+//       is: as a function of its arguments, with then on the eventual, and through core's pipe, compose and
+//       then, each of which is two calls on the pool; and composed first and wrapped once, which is one.
 //
 //  Prints what it does, and exits non-zero if an answer is wrong, something ran that should not have, or a
 //  composition took the time of the work it composed.
@@ -26,11 +36,26 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <functional>
+#include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
 
 #include "concurrent/eventual.hpp"
 #include "concurrent/thread_pool.hpp"
+
+#if __cplusplus >= 202002L && defined(__has_include)
+#if __has_include(<snicholls/core/functional/combinators.hpp>)
+#include <snicholls/core/first_match.hpp>
+#include <snicholls/core/functional/bind.hpp>
+#include <snicholls/core/functional/combinators.hpp>
+#include <snicholls/core/functional/curry.hpp>
+#include <snicholls/core/overloaded.hpp>
+#define EVENTUAL_DEMO_CORE_FUNCTIONAL 1
+#endif
+#endif
 
 using namespace snicholls;
 using namespace std::chrono_literals;
@@ -246,6 +271,203 @@ void waiting_inside_the_pool()
     expect(total == expected && leaves.load() == 100, "the nested calls gave the wrong answer");
 }
 
+// ---- 5. a deadline ---------------------------------------------------------------------------------------------
+
+void a_deadline()
+{
+    work_stealing_task_pool pool(4);
+    std::atomic<int> formatted{0};
+    std::atomic<int> gave_up_after_ms{-1};
+
+    // Would take 5 seconds. It takes a stop token, so it can find out that nobody is waiting any more.
+    auto slow_lookup = [&](eventual_stop_token stop, int id) {
+        const auto t0 = clock_type::now();
+        for (int step = 0; step < 500 && !stop.stop_requested(); ++step)
+            std::this_thread::sleep_for(10ms);
+        if (stop.stop_requested())
+            gave_up_after_ms = int(ms_since(t0));
+        return "customer-" + std::to_string(id);
+    };
+    auto format = [&](const std::string& customer, int orders) {
+        ++formatted;
+        return customer + ": " + std::to_string(orders) + " orders";
+    };
+    {
+        eventual_scope scope(pool, 300ms);              // everything made through it has 300 ms
+        auto slow_lookup_ = scope.nonblocking(slow_lookup);
+        auto count_ = scope.nonblocking([](int id) { return id * 3; });
+        auto format_ = scope.nonblocking(format);
+
+        const auto t0 = clock_type::now();
+        auto report = format_(slow_lookup_(7), count_(7));
+        bool timed_out = false;
+        try {
+            (void)report.get();
+        } catch (const eventual_timed_out&) {
+            timed_out = true;
+        }
+        const double waited = ms_since(t0);
+        // The lookup is still inside its function when the deadline passes: give it a moment to notice
+        for (int i = 0; i < 200 && gave_up_after_ms.load() < 0; ++i)
+            std::this_thread::sleep_for(5ms);
+        std::printf("5. a report with 300 ms to finish and a lookup that takes 5 s: the waiter was released after %.0f ms with\n"
+                    "   eventual_timed_out; format was never called (%d calls); the lookup saw its stop token and returned after %d ms\n",
+                    waited, formatted.load(), gave_up_after_ms.load());
+        expect(timed_out, "the deadline did not release the waiter");
+        expect(waited >= 290.0 && waited < 3000.0, "the waiter was not released at the deadline");
+        expect(formatted.load() == 0, "a function ran after its scope's deadline had passed");
+        expect(gave_up_after_ms.load() >= 0 && gave_up_after_ms.load() < 3000, "the lookup did not see its stop token");
+    }
+    {
+        // The same deadline on a clock that moves when told: an hour passes in no time at all
+        auto clock = std::make_shared<manual_clock>();
+        eventual_scope scope(pool, std::chrono::hours(1), clock);
+        eventual_source<int> never;
+        auto waiting = scope.nonblocking([](int v) { return v; })(never.eventual());
+        const auto t0 = clock_type::now();
+        clock->advance(std::chrono::minutes(59));
+        const bool early = waiting.wait_for(20ms);
+        clock->advance(std::chrono::minutes(1));
+        const bool released = waiting.wait_for(10s);
+        std::printf("   and a one-hour deadline on a clock moved by hand: not passed at 59 minutes, passed at 60, in %.0f ms of real time\n",
+                    ms_since(t0));
+        expect(!early && released && waiting.failed() && scope.timed_out(), "the manual clock's deadline did not behave");
+    }
+}
+
+// ---- 6. anything that can be called ----------------------------------------------------------------------------
+
+int twice(int v) { return 2 * v; }
+int add(int a, int b) { return a + b; }
+
+struct scale {                                          // a struct with a call operator
+    int by;
+    int operator()(int v) const { return v * by; }
+};
+struct describe {                                       // an overload set: one wrapper, called with either
+    std::string operator()(int v) const { return "int " + std::to_string(v); }
+    std::string operator()(const std::string& s) const { return "text " + s; }
+};
+struct account {
+    int balance;
+    int after(int deposit) const { return balance + deposit; }
+};
+
+void every_kind(int& line, const char* kind, bool right)
+{
+    std::printf("   %2d. %-52s %s\n", ++line, kind, right ? "ok" : "WRONG");
+    expect(right, kind);
+}
+
+void any_callable()
+{
+    mutex_task_pool pool(4);
+    int line = 0;
+    std::printf("6. anything that can be called goes through nonblocking(pool, f), and is called as f is:\n");
+
+    every_kind(line, "a lambda", nonblocking(pool, [](int v) { return v + 1; })(1).get() == 2);
+    every_kind(line, "a generic lambda (auto parameters)",
+               nonblocking(pool, [](auto a, auto b) { return a + b; })(std::string("a"), std::string("b")).get() == "ab");
+    int total = 100;
+    every_kind(line, "a lambda that captures", nonblocking(pool, [&total](int v) { return total + v; })(1).get() == 101);
+    every_kind(line, "a function", nonblocking(pool, twice)(4).get() == 8);
+    every_kind(line, "a function pointer", nonblocking(pool, &add)(4, 5).get() == 9);
+    every_kind(line, "a struct with a call operator", nonblocking(pool, scale{3})(4).get() == 12);
+    auto describe_ = nonblocking(pool, describe{});
+    every_kind(line, "an overload set, called with an int and with a string",
+               describe_(7).get() == "int 7" && describe_(std::string("x")).get() == "text x");
+    every_kind(line, "a std::function", nonblocking(pool, std::function<int(int)>(twice))(5).get() == 10);
+
+    account savings{10};
+    auto after = nonblocking(pool, &account::after);
+    every_kind(line, "a member function, on a pointer, a copy or a std::ref",
+               after(&savings, 5).get() == 15 && after(savings, 5).get() == 15 && after(std::ref(savings), 5).get() == 15);
+    every_kind(line, "a member", nonblocking(pool, &account::balance)(&savings).get() == 10);
+
+    auto make = nonblocking(pool, [](int v) { return std::make_unique<int>(v); });
+    auto open = nonblocking(pool, [](std::unique_ptr<int> p) { return *p + 1; });
+    every_kind(line, "an argument and an answer that can only be moved", open(make(41)).get() == 42);
+
+    // A wrapper takes eventuals where the function takes values, so the kinds mix freely
+    auto mixed = nonblocking(pool, &add)(nonblocking(pool, scale{3})(4), nonblocking(pool, &account::after)(&savings, 5));
+    every_kind(line, "and all of them composed: add(scale{3}(4), savings.after(5))", mixed.get() == 27);
+}
+
+// ---- 7. with snicholls-core's functional programming -----------------------------------------------------------
+
+#if defined(EVENTUAL_DEMO_CORE_FUNCTIONAL)
+double half(double v) { return v / 2; }
+
+// An executor that counts what it is given, to show how many calls each way of composing makes
+struct counting_pool {
+    mutex_task_pool& pool;
+    std::atomic<int>& calls;
+    template <typename F>
+    void submit(F&& f)
+    {
+        ++calls;
+        pool.submit(std::forward<F>(f));
+    }
+};
+
+void with_core_functional()
+{
+    namespace fn = snicholls::fn;
+    using namespace snicholls::fn::placeholders;
+    mutex_task_pool pool(4);
+    int line = 0;
+    std::printf("7. with snicholls-core's functional programming. The function that is wrapped:\n");
+
+    auto visit = nonblocking(pool, overloaded{[](int v) { return "int " + std::to_string(v); },
+                                              [](const std::string& s) { return "text " + s; },
+                                              &half});
+    every_kind(line, "overloaded{lambda, lambda, &function}",
+               visit(7).get() == "int 7" && visit(std::string("x")).get() == "text x" && visit(3.0).get() == 1.5);
+    auto first = nonblocking(pool, first_match{[](int v) { return v; }, [](const auto&) { return -1; }});
+    every_kind(line, "first_match{...}: the first that accepts the argument", first(7).get() == 7 && first("no").get() == -1);
+    auto plus_one = [](int v) { return v + 1; };
+    every_kind(line, "fn::compose(twice, plus_one): twice(plus_one(3))", nonblocking(pool, fn::compose(twice, plus_one))(3).get() == 8);
+    every_kind(line, "fn::pipe(twice, plus_one): plus_one(twice(3))", nonblocking(pool, fn::pipe(twice, plus_one))(3).get() == 7);
+    every_kind(line, "fn::partial(add, 10)", nonblocking(pool, fn::partial(add, 10))(5).get() == 15);
+    every_kind(line, "fn::bind(add, _1, 100)", nonblocking(pool, fn::bind(add, _1, 100))(5).get() == 105);
+    every_kind(line, "fn::juxt(twice, fn::identity): both answers, as a tuple",
+               nonblocking(pool, fn::juxt(twice, fn::identity))(4).get() == std::make_tuple(8, 4));
+
+    // Every way to compose, on one sum: plus_one(twice(5)). The first five make two calls on the pool, the second
+    // handed the eventual of the first, and building them waits for nothing. The last composes the plain
+    // functions first, at compile time, and wraps the result: one call on the pool.
+    std::printf("   and every way to compose plus_one(twice(5)), with the calls each makes on the pool:\n");
+    std::atomic<int> calls{0};
+    counting_pool counted{pool, calls};
+    auto twice_ = nonblocking(counted, twice);
+    auto plus_one_ = nonblocking(counted, plus_one);
+    auto composed_as = [&](const char* how, eventual<int> answer, int expected_calls) {
+        const bool right = answer.get() == 11 && calls.load() == expected_calls;
+        std::printf("   %2d. %-58s = %d, %d call%s  %s\n", ++line, how, answer.get(), calls.load(), calls.load() == 1 ? " " : "s",
+                    right ? "ok" : "WRONG");
+        expect(right, how);
+        calls = 0;
+    };
+    composed_as("as a function of its arguments: plus_one_(twice_(5))", plus_one_(twice_(5)), 2);
+    composed_as("then, on the eventual: twice_(5).then(pool, plus_one)", twice_(5).then(counted, plus_one), 2);
+    composed_as("fn::pipe(twice_, plus_one_)(5), left to right", fn::pipe(twice_, plus_one_)(5), 2);
+    composed_as("fn::compose(plus_one_, twice_)(5), right to left", fn::compose(plus_one_, twice_)(5), 2);
+    composed_as("5 | fn::then(twice_) | fn::then(plus_one_)", 5 | fn::then(twice_) | fn::then(plus_one_), 2);
+    composed_as("composed first, wrapped once: nonblocking(pool, fn::pipe(twice, plus_one))(5)",
+                nonblocking(counted, fn::pipe(twice, plus_one))(5), 1);
+
+    // And arguments: an eventual can be bound like any other value
+    auto add_ = nonblocking(counted, add);
+    eventual<int> bound = fn::partial(add_, twice_(1))(plus_one_(1));
+    every_kind(line, "fn::partial(add_, twice_(1))(plus_one_(1)): an eventual, bound", bound.get() == 4);
+}
+#else
+void with_core_functional()
+{
+    std::printf("7. with snicholls-core's functional programming: not shown, it needs C++20 (make demo-eventual builds it so)\n");
+}
+#endif
+
 } // namespace
 
 int main()
@@ -253,6 +475,9 @@ int main()
     the_idea();
     reports();
     waiting_inside_the_pool();
+    a_deadline();
+    any_callable();
+    with_core_functional();
     if (failures != 0) {
         std::printf("\n%d check(s) failed\n", failures);
         return 1;

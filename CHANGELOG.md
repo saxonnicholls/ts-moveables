@@ -28,6 +28,31 @@ git tag, and `make check-version` fails if those three ever disagree.
   - **Cost** (`make bench-eventual`): about 2 microseconds a call, slightly less than a `std::future` on the same
     pool (525 against 507 thousand calls a second on four workers) and nine times `std::async`.
   - 16 tests in the main suite; `make demo-eventual` in CI.
+- **`nonblocking`: every kind of callable, and snicholls-core's functional programming, shown and tested.** Nothing
+  in the header changed: a wrapped function has always been called through `std::invoke`. A test and the demo now
+  cover a lambda (generic, capturing, `mutable`), a function, a function pointer, a struct, an overload set,
+  `std::function`, `std::bind`, a member function and a member; and, as C++20, core's `overloaded`, `first_match`,
+  `compose`, `pipe`, `partial`, `bind` and `juxt` as the function that is wrapped, and the wrappers themselves
+  through `pipe`, `compose` and `then`. The README sets out what `eventual` adds over the pools, `task_group`,
+  `task_graph`, the event loop and `std::future`: blocking code made asynchronous with no change to its logic.
+  `make demo-eventual` is now built as C++20, for its last part.
+- **`scripts/run_demo.sh` and `scripts/run_test.sh`**: a demo or a test suite by name (`run_demo.sh eventual`,
+  `run_test.sh fs`), several, or `--all` with a summary; `--list`, `--help`, `--timeout`, `--keep-going`, and for
+  tests `--asan`, `--tsan`, `--debug`, `--stress`. The names are read from the Makefile, and each runs under a time
+  limit, so a demo that hangs fails with a message.
+- **`eventual_scope`: cancelling, and deadlines** (`concurrent/eventual.hpp`). `eventual_scope scope(pool, 2s)`
+  gives everything made through `scope.nonblocking(f)` two seconds; `scope.cancel()` stops it by hand.
+  - A call that has not started is given up at once and never made; its eventual, and what depends on it, fails
+    with `eventual_cancelled` or `eventual_timed_out`, and a waiter in `get()` is released. A call that is running
+    cannot be stopped from outside: it finishes, or returns early if it takes an `eventual_stop_token` (or a
+    `std::stop_token`, as C++20) and looks at it.
+  - A deadline is measured on a `loop_clock`: real time, or a `manual_clock` or `scaled_clock` of yours. One thread
+    for the process fires deadlines, so no event loop is needed; `expire()` is public, so a loop or a `time_master`
+    can keep the deadline instead.
+  - `wait_for` and `wait_until` on an eventual: the caller stops waiting and the work carries on.
+  - A waiter now sleeps on the call it asked about, helping its arguments along without blocking in them, so
+    giving that call up always wakes it.
+  - 6 more tests; the demo gains a deadline.
 - **`wait`, `notify_one` and `notify_all` on `moveable_atomic_shared_ptr`**, completing the interface of C++20's
   `std::atomic<std::shared_ptr<T>>`. The pointer stays one word: waiters are kept in a table shared by all atomic
   smart pointers, keyed by the pointer's address, and a notify with nobody waiting costs one load. One test body
@@ -68,6 +93,12 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ### Fixed
 
+- **`eventual`: a pool thread could enter an executor that had just been destroyed.** A waiter can run a call
+  itself; when it did so before the thread handing that call to the executor had got there, the caller could have
+  the answer, and destroy the executor, with that thread still on its way in. A call is now handed to its executor
+  before any waiter can run it. Found by the ThreadSanitizer stress job on macOS ARM64, in the commit that added
+  `eventual`; a test now destroys a pool the moment its last answer is in, 400 times, and another makes 20,000
+  chains of calls that nobody waits for, which only the pool can run.
 - **The protocol and loop-clock twin tests did not compile on Windows,** where the HTTP server and the event loop
   do not exist. They are guarded as the other HTTP tests are.
 - **`tests/net/tests_collective.cpp`, the killed-peer test,** could fail on a fast machine: the rank that was to

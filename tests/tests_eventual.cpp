@@ -9,6 +9,8 @@
 //  A wrapped call returns before its arguments exist, and nobody waits for them; calls that share no argument run
 //  side by side; waiting on a pool's own thread cannot deadlock it; exceptions and results carry errors down a
 //  chain without calling what depends on them; an eventual<void> orders two calls; every executor behaves the same.
+//  A scope gives up what has not started, by hand or at a deadline, and a deadline on a manual clock passes when the
+//  test says so.
 //
 //  Nothing here sleeps to make a point: a call is held back by a gate (an eventual_source the test sets when it
 //  chooses), so "not ready yet" is a fact and not a race against a clock.
@@ -19,11 +21,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -35,6 +39,17 @@
 #if __has_include(<snicholls/core/result.hpp>)
 #include <snicholls/core/result.hpp>
 #define TS_MOVEABLES_TEST_CORE_RESULT 1
+#endif
+#endif
+
+#if __cplusplus >= 202002L && defined(__has_include)
+#if __has_include(<snicholls/core/functional/combinators.hpp>)
+#include <snicholls/core/first_match.hpp>
+#include <snicholls/core/functional/bind.hpp>
+#include <snicholls/core/functional/combinators.hpp>
+#include <snicholls/core/functional/curry.hpp>
+#include <snicholls/core/overloaded.hpp>
+#define TS_MOVEABLES_TEST_CORE_FUNCTIONAL 1
 #endif
 #endif
 
@@ -402,6 +417,377 @@ void stress(Executor& exec, const char* name)
     pass(name);
 }
 
+// The moment the last answer is in hand, the executor may go: nothing of eventual's may still be on its way into it.
+// (A waiter can run a call before the pool thread that was handing it over has finished doing so.)
+void test_executor_destroyed_as_soon_as_the_answer_is_in()
+{
+    for (int round = 0; round < 400; ++round) {
+        mutex_task_pool pool(2);
+        auto step = nonblocking(pool, [](int v) { return v + 1; });
+        auto both = nonblocking(pool, [](int a, int b) { return a + b; });
+        eventual<int> a = step(step(step(round)));
+        eventual<int> b = step(step(round));
+        assert(both(a, b).get() == 2 * round + 5);
+    }                                                   // the pool is destroyed here, every round
+    pass("eventual: an executor can be destroyed as soon as the last answer is in hand");
+}
+
+// A call is made whether or not anybody waits for it. wait_for runs nothing itself, so only the pool can have made
+// these. (The pool can pick a call up before the thread handing it over has marked it ready: it must still run it.)
+void test_a_call_nobody_waits_for_is_still_made()
+{
+    using namespace std::chrono_literals;
+    work_stealing_task_pool pool(4);
+    std::atomic<int> made{0};
+    auto step = nonblocking(pool, [&made](int v) {
+        ++made;
+        return v + 1;
+    });
+    const int rounds = 20000;
+    for (int round = 0; round < rounds; ++round) {
+        eventual<int> chain = step(step(round));        // the second is handed over by a pool thread
+        assert(chain.wait_for(30s));
+    }
+    assert(made.load() == 2 * rounds);
+    pass("eventual: a call nobody waits for is still made (20,000 chains, timed waits only)");
+}
+
+// ---- what can be wrapped --------------------------------------------------------------------------------------
+
+int callable_twice(int v) { return 2 * v; }
+int callable_add(int a, int b) { return a + b; }
+int callable_quiet(int v) noexcept { return v + 2; }
+struct callable_scale {
+    int by;
+    int operator()(int v) const { return v * by; }
+};
+struct callable_set {
+    int operator()(int v) const { return v; }
+    std::string operator()(const std::string& s) const { return s + "!"; }
+};
+struct callable_account {
+    int balance = 10;
+    int after(int v) const { return balance + v; }
+};
+
+void test_every_kind_of_callable()
+{
+    mutex_task_pool pool(2);
+    assert(nonblocking(pool, [](int v) { return v; })(1).get() == 1);
+    assert(nonblocking(pool, [](auto v) { return v + v; })(2).get() == 4);
+    assert(nonblocking(pool, [n = 0](int v) mutable { return ++n + v; })(1).get() == 2);
+    assert(nonblocking(pool, callable_twice)(1).get() == 2);
+    assert(nonblocking(pool, &callable_add)(1, 2).get() == 3);
+    assert(nonblocking(pool, callable_quiet)(1).get() == 3);
+    assert(nonblocking(pool, callable_scale{3})(2).get() == 6);
+    auto set = nonblocking(pool, callable_set{});
+    assert(set(5).get() == 5 && set(std::string("a")).get() == "a!");
+    assert(nonblocking(pool, std::function<int(int)>(callable_twice))(1).get() == 2);
+    assert(nonblocking(pool, std::bind(callable_add, std::placeholders::_1, 10))(1).get() == 11);
+
+    callable_account account;
+    auto after = nonblocking(pool, &callable_account::after);
+    assert(after(&account, 5).get() == 15 && after(account, 5).get() == 15 && after(std::ref(account), 5).get() == 15);
+    assert(nonblocking(pool, &callable_account::balance)(&account).get() == 10);
+
+    // A mutable lambda starts each call from the wrapper's copy: two calls cannot share, or race on, its state
+    auto counter = nonblocking(pool, [n = 0]() mutable { return ++n; });
+    assert(counter().get() == 1 && counter().get() == 1);
+    pass("nonblocking: a lambda, generic or mutable, a function, a pointer to one, a struct, an overload set, std::function, "
+         "std::bind, a member function and a member");
+}
+
+#if defined(TS_MOVEABLES_TEST_CORE_FUNCTIONAL)
+double callable_half(double v) { return v / 2; }
+
+// Counts what it is handed, to tell two calls on the pool from one
+struct counting_pool {
+    mutex_task_pool& pool;
+    std::atomic<int>& calls;
+    template <typename F>
+    void submit(F&& f)
+    {
+        ++calls;
+        pool.submit(std::forward<F>(f));
+    }
+};
+
+void test_core_functional()
+{
+    namespace fn = snicholls::fn;
+    using namespace snicholls::fn::placeholders;
+    mutex_task_pool pool(2);
+    auto plus_one = [](int v) { return v + 1; };
+
+    // core's callables, wrapped
+    auto visit = nonblocking(pool, overloaded{[](int v) { return v + 1; }, [](const std::string& s) { return s + "!"; }, &callable_half});
+    assert(visit(1).get() == 2 && visit(std::string("a")).get() == "a!" && visit(3.0).get() == 1.5);
+    auto first = nonblocking(pool, first_match{[](int v) { return v; }, [](const auto&) { return -1; }});
+    assert(first(7).get() == 7 && first("no").get() == -1);
+    assert(nonblocking(pool, fn::compose(callable_twice, plus_one))(3).get() == 8);
+    assert(nonblocking(pool, fn::pipe(callable_twice, plus_one))(3).get() == 7);
+    assert(nonblocking(pool, fn::partial(callable_add, 10))(5).get() == 15);
+    assert(nonblocking(pool, fn::bind(callable_add, _1, 100))(5).get() == 105);
+    assert(nonblocking(pool, fn::juxt(callable_twice, fn::identity))(4).get() == std::make_tuple(8, 4));
+
+    // The wrappers, composed by core: a call on the pool per stage. Composed first and wrapped once: one call.
+    std::atomic<int> calls{0};
+    counting_pool counted{pool, calls};
+    auto twice_ = nonblocking(counted, callable_twice);
+    auto plus_one_ = nonblocking(counted, plus_one);
+    auto add_ = nonblocking(counted, callable_add);
+    auto gives = [&calls](eventual<int> answer, int value, int expected_calls) {
+        const bool right = answer.get() == value && calls.load() == expected_calls;
+        calls = 0;
+        return right;
+    };
+    assert(gives(plus_one_(twice_(5)), 11, 2));
+    assert(gives(twice_(5).then(counted, plus_one), 11, 2));
+    assert(gives(fn::pipe(twice_, plus_one_)(5), 11, 2));
+    assert(gives(fn::compose(plus_one_, twice_)(5), 11, 2));
+    assert(gives(5 | fn::then(twice_) | fn::then(plus_one_), 11, 2));
+    assert(gives(fn::pipe(twice_, plus_one_, twice_)(5), 22, 3));
+    assert(gives(nonblocking(counted, fn::pipe(callable_twice, plus_one))(5), 11, 1));
+    assert(gives(fn::partial(add_, twice_(1))(plus_one_(1)), 4, 3));
+    pass("nonblocking: snicholls-core's overloaded, first_match, compose, pipe, partial, bind and juxt, wrapped; and the "
+         "wrappers through pipe, compose and then");
+}
+#endif
+
+// ---- scopes: cancel, deadlines, the stop token, timed waits --------------------------------------------------
+
+template <typename E, typename F>
+bool throws(F&& f)
+{
+    try {
+        f();
+    } catch (const E&) {
+        return true;
+    } catch (...) {
+    }
+    return false;
+}
+
+void test_timed_waits()
+{
+    mutex_task_pool pool(1);
+    eventual_source<int> gate;
+    std::atomic<int> calls{0};
+    auto plus_one = nonblocking(pool, [&calls](int v) {
+        ++calls;
+        return v + 1;
+    });
+    eventual<int> e = plus_one(gate.eventual());
+    assert(!e.wait_for(std::chrono::milliseconds(5)) && calls.load() == 0);
+    assert(!e.wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(5)));
+    gate.set_value(1);
+    assert(e.wait_for(std::chrono::seconds(30)) && e.get() == 2);
+    assert(e.wait_for(std::chrono::milliseconds(0)));           // already there
+    pass("eventual: wait_for and wait_until stop waiting on time, and leave the work alone");
+}
+
+void test_cancel_gives_up_what_has_not_started()
+{
+    mutex_task_pool pool(2);
+    eventual_scope scope(pool);
+    std::atomic<int> calls{0};
+    auto step = scope.nonblocking([&calls](int v) {
+        ++calls;
+        return v + 1;
+    });
+    static_assert(std::is_copy_constructible_v<eventual_scope<mutex_task_pool>>);
+
+    // Finished work stands
+    eventual<int> finished = step(1);
+    assert(finished.get() == 2);
+
+    eventual_source<int> gate;                          // never set: everything below waits on it
+    eventual<int> first = step(gate.eventual());
+    eventual<int> second = step(first);
+    eventual<int> third = step(second);
+    assert(!scope.stop_requested() && !third.ready());
+
+    auto copy = scope;                                  // a handle: the copy stops the same calls
+    assert(copy.cancel() && !scope.cancel());           // the first request wins
+    assert(scope.stop_requested() && !scope.timed_out());
+
+    // Given up at once, without their argument ever arriving, and never called
+    assert(first.ready() && second.ready() && third.ready() && first.failed() && third.failed());
+    assert(throws<eventual_cancelled>([&] { (void)third.get(); }));
+    assert(!throws<eventual_timed_out>([&] { (void)third.get(); }));
+    assert(calls.load() == 1 && finished.get() == 2);
+
+    // A call made through the scope after that fails at once, and is not made
+    eventual<int> late = step(5);
+    assert(late.ready() && late.failed() && calls.load() == 1);
+
+    // A wrapper that is not in the scope is not affected, but a cancelled value still stops what takes it
+    auto outside = nonblocking(pool, [&calls](int v) {
+        ++calls;
+        return v * 10;
+    });
+    assert(outside(4).get() == 40);
+    eventual<int> downstream = outside(third);
+    downstream.wait();
+    assert(downstream.failed() && calls.load() == 2);
+    gate.set_value(0);                                  // late, and harmless
+    pool.wait_idle();
+    assert(calls.load() == 2);
+    pass("eventual_scope: cancel gives up every call not started, at once, and those made afterwards; finished work stands");
+}
+
+void test_running_calls_and_the_stop_token()
+{
+    work_stealing_task_pool pool(4);
+    eventual_scope scope(pool);
+
+    // A function that takes the token first is given it, and can stop early
+    std::atomic<bool> started{false}, holding{false}, loose{false};
+    auto patient = scope.nonblocking([&](eventual_stop_token stop, int v) {
+        started = true;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        return stop.stop_requested() ? -v : v;
+    });
+    // One that does not is left to finish: held here until the test lets it go
+    auto stubborn = scope.nonblocking([&](int v) {
+        holding = true;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!loose.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        return v;
+    });
+
+    eventual<int> a = patient(7);
+    eventual<int> b = stubborn(8);
+    spin_until([&] { return started.load() && holding.load(); });       // both are inside their functions
+    scope.cancel();
+    assert(a.get() == -7);                              // it saw the token and returned: its answer stands
+    assert(!b.ready());                                 // still running: nothing can stop it from outside
+    loose = true;
+    assert(b.get() == 8);
+
+#if defined(__cpp_lib_jthread)
+    // The same with the standard's token
+    eventual_scope standard(pool);
+    std::atomic<bool> begun{false};
+    auto waits = standard.nonblocking([&](std::stop_token stop) {
+        begun = true;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        return stop.stop_requested();
+    });
+    eventual<bool> saw = waits();
+    spin_until([&] { return begun.load(); });
+    standard.cancel();
+    assert(saw.get());
+    pass("eventual_scope: a running call is not interrupted; one that takes a stop token (ours or std's) returns early");
+#else
+    pass("eventual_scope: a running call is not interrupted; one that takes an eventual_stop_token returns early");
+#endif
+}
+
+// A deadline on a manual clock passes when the test moves the clock, not when the wall clock gets there
+void test_deadline_on_a_manual_clock()
+{
+    using namespace std::chrono_literals;
+    mutex_task_pool pool(2);
+    auto clock = std::make_shared<manual_clock>();
+    eventual_scope scope(pool, 2s, clock);
+    std::atomic<int> calls{0};
+    auto step = scope.nonblocking([&calls](int v) {
+        ++calls;
+        return v + 1;
+    });
+
+    assert(step(1).get() == 2);                         // in time: nothing unusual
+    eventual_source<int> gate;
+    eventual<int> waiting = step(step(gate.eventual()));
+    clock->advance(1999ms);
+    assert(!waiting.wait_for(30ms) && !scope.stop_requested());         // a millisecond short
+    clock->advance(1ms);
+    assert(waiting.wait_for(30s));                      // released by the deadline, not by the gate
+    assert(scope.timed_out() && waiting.failed() && calls.load() == 1);
+    assert(throws<eventual_timed_out>([&] { (void)waiting.get(); }));
+    assert(throws<eventual_cancelled>([&] { (void)waiting.get(); }));    // a timeout is a cancellation
+    assert(step(3).failed());
+    assert(!scope.expire() && !scope.cancel());         // already stopped
+
+    // A scope whose work finishes in time is never stopped, however far the clock then moves
+    auto clock2 = std::make_shared<manual_clock>();
+    eventual_scope quick(pool, 2s, clock2);
+    assert(quick.nonblocking([](int v) { return v; })(9).get() == 9);
+    pass("eventual_scope: a 2 second deadline on a manual clock holds at 1,999 ms and passes at 2,000");
+}
+
+void test_deadline_in_real_time_and_by_hand()
+{
+    using namespace std::chrono_literals;
+    mutex_task_pool pool(2);
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        eventual_scope scope(pool, 60ms);
+        eventual_source<int> gate;
+        eventual<int> e = scope.nonblocking([](int v) { return v; })(gate.eventual());
+        assert(throws<eventual_timed_out>([&] { (void)e.get(); }));       // get() blocks, and the deadline frees it
+        const auto took = std::chrono::steady_clock::now() - t0;
+        assert(took >= 55ms && took < 20s && scope.timed_out());
+    }
+    {
+        // expire() is what a deadline calls: an event loop's timer, or a time_master, can call it instead
+        eventual_scope scope(pool);
+        eventual_source<int> gate;
+        eventual<int> e = scope.nonblocking([](int v) { return v; })(gate.eventual());
+        std::thread timer([scope] { scope.expire(); });
+        assert(throws<eventual_timed_out>([&] { (void)e.get(); }));
+        timer.join();
+    }
+    pass("eventual_scope: a real-time deadline frees a waiter in get(); expire() lets any timer keep the deadline");
+}
+
+// Threads make calls through a scope while it is cancelled under them: every eventual ends, one way or the other
+void test_cancel_under_load()
+{
+    work_stealing_task_pool pool(4);
+    for (int round = 0; round < 40; ++round) {
+        eventual_scope scope(pool);
+        auto add = scope.nonblocking([](std::uint64_t a, std::uint64_t b) { return a + b; });
+        auto leaf = scope.nonblocking([](std::uint64_t v) { return v; });
+        std::atomic<int> values{0}, given_up{0}, wrong{0};
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 3; ++t)
+            ts.emplace_back([&] {
+                for (int i = 0; i < 60; ++i) {
+                    eventual<std::uint64_t> sum = leaf(std::uint64_t(0));
+                    for (std::uint64_t k = 1; k <= 8; ++k)
+                        sum = add(sum, leaf(k));
+                    try {
+                        if (sum.get() == 36)
+                            ++values;
+                        else
+                            ++wrong;
+                    } catch (const eventual_cancelled&) {
+                        ++given_up;
+                    } catch (...) {
+                        ++wrong;
+                    }
+                }
+            });
+        std::thread canceller([&, round] {
+            for (int i = 0; i < round * 50; ++i)
+                std::this_thread::yield();
+            scope.cancel();
+        });
+        for (auto& t : ts)
+            t.join();
+        canceller.join();
+        assert(wrong.load() == 0 && values.load() + given_up.load() == 180);
+    }
+    pass("eventual_scope: cancelled under 3 threads making calls, every eventual ends with its value or eventual_cancelled");
+}
+
 } // namespace
 
 void run_eventual_tests()
@@ -442,6 +828,18 @@ void run_eventual_tests()
     test_order_by_eventual_void();
     test_values_that_cannot_be_copied();
     test_sources_and_futures();
+    test_executor_destroyed_as_soon_as_the_answer_is_in();
+    test_a_call_nobody_waits_for_is_still_made();
+    test_every_kind_of_callable();
+#if defined(TS_MOVEABLES_TEST_CORE_FUNCTIONAL)
+    test_core_functional();
+#endif
+    test_timed_waits();
+    test_cancel_gives_up_what_has_not_started();
+    test_running_calls_and_the_stop_token();
+    test_deadline_on_a_manual_clock();
+    test_deadline_in_real_time_and_by_hand();
+    test_cancel_under_load();
     {
         work_stealing_task_pool pool(4);
         stress(pool, "eventual: 4 threads build and wait on 240 trees of 63 calls each (work_stealing_task_pool)");
