@@ -22,6 +22,9 @@
 #include "../../TSMoveables/http/server.hpp"
 #include "../support/protocol_models.hpp"
 
+// The server and its protocols are POSIX only: elsewhere there is nothing to run the kit against
+#if SNICHOLLS_HAS_HTTP_SERVER
+
 namespace {
 
 using namespace protocol_tests;
@@ -216,3 +219,9 @@ void run_protocol_delegate_interface_tests()
     test_model_through_adapters();
     test_hosts_through_adapters();
 }
+
+#else // !SNICHOLLS_HAS_HTTP_SERVER
+
+void run_protocol_delegate_interface_tests() {}
+
+#endif

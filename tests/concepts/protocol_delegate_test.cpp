@@ -21,6 +21,9 @@
 #include "../../TSMoveables/http/websocket.hpp"
 #include "../support/protocol_models.hpp"
 
+// The server and its protocols are POSIX only: elsewhere there is nothing to run the kit against
+#if SNICHOLLS_HAS_HTTP_SERVER
+
 namespace {
 
 using namespace protocol_tests;
@@ -130,3 +133,9 @@ void run_protocol_delegate_concept_tests()
     test_models_as_themselves();
     test_kit_catches_a_broken_protocol();
 }
+
+#else // !SNICHOLLS_HAS_HTTP_SERVER
+
+void run_protocol_delegate_concept_tests() {}
+
+#endif

@@ -110,6 +110,8 @@ void test_model_through_adapters()
          "through any_loop_clock");
 }
 
+// The event loop is POSIX only: the clocks and their kit are not
+#if SNICHOLLS_HAS_EVENT_LOOP
 void test_loop_on_a_model()
 {
     event_loop loop;
@@ -129,6 +131,7 @@ void test_loop_on_a_model()
     assert(fired == 1);
     pass("loop clock interface: an event loop keeps time by a no-vtable model, through loop_clock_adapter");
 }
+#endif
 
 } // namespace
 
@@ -136,5 +139,7 @@ void run_loop_clock_interface_tests()
 {
     test_shipped_clocks();
     test_model_through_adapters();
+#if SNICHOLLS_HAS_EVENT_LOOP
     test_loop_on_a_model();
+#endif
 }
