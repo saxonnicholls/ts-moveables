@@ -790,6 +790,40 @@ void test_cancel_under_load()
 
 } // namespace
 
+void test_a_stopped_scope_starts_nothing_more()
+{
+    // The call that is running sees the stop and returns at once, which makes the call after it ready at the very
+    // moment the scope is giving up what it finds waiting. That call must not be made.
+    work_stealing_task_pool pool(4);
+    std::atomic<int> made{0};
+    for (int round = 0; round < 400; ++round) {
+        eventual_scope<work_stealing_task_pool> scope(pool);
+        std::atomic<bool> running{false};
+        auto first = scope.nonblocking([&](eventual_stop_token stop) {
+            running = true;
+            while (!stop.stop_requested())
+                std::this_thread::yield();
+            return 1;                               // returns the moment it is told to stop
+        });
+        auto second = scope.nonblocking([&](int x) {
+            ++made;
+            return x;
+        });
+        auto last = second(first());
+        spin_until([&] { return running.load(); });
+        scope.cancel();
+        last.wait();
+        assert(last.failed());
+        try {
+            last.get();
+            assert(false);
+        } catch (const eventual_cancelled&) {
+        }
+    }
+    assert(made.load() == 0);
+    pass("eventual_scope: a call that becomes ready as its scope is stopped is not made (400 rounds)");
+}
+
 // ---- catch and finally ------------------------------------------------------------------------------------------
 
 struct not_found : std::runtime_error {
@@ -1191,6 +1225,7 @@ void run_eventual_tests()
     test_deadline_on_a_manual_clock();
     test_deadline_in_real_time_and_by_hand();
     test_cancel_under_load();
+    test_a_stopped_scope_starts_nothing_more();
     test_on_error_catches_as_catch_does();
     test_on_error_costs_a_value_nothing();
     test_on_error_and_a_result();

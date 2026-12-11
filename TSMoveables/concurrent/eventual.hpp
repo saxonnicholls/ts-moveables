@@ -1130,7 +1130,19 @@ namespace snicholls
             std::apply([&](auto&... slot) { (d::add_need(state->needs, slot.need()), ...); }, held->slots);
 
             d::shared_state<result_type>* self = state.get();
-            state->work = [self, held]() mutable {
+            state->work = [self, held, scope = scope_]() mutable {
+                // A scope that has been stopped starts nothing more. Stopping gives up the calls it finds waiting,
+                // but a call can become ready at that very moment (the call it waited for saw the stop and
+                // returned): it is caught here, and fails as the others do.
+                if (scope != nullptr) {
+                    const int why = scope->stop.load(std::memory_order_acquire);
+                    if (why != d::scope_state::running_) {
+                        held.reset();
+                        self->error = d::scope_state::reason(why);
+                        self->finish();
+                        return;
+                    }
+                }
                 try {
                     auto call = [&](auto&... slot) -> decltype(auto) {
                         return std::apply(d::invoker<F>{held->f}, std::tuple_cat(slot.refs()...));

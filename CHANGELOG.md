@@ -31,6 +31,14 @@ git tag, and `make check-version` fails if those three ever disagree.
   - 14 tests; `make demo-portfolio-table` in CI. Not done: removing rows, a conflating feed for slow listeners, a
     moveable form, a benchmark against a mutex and a map.
 
+### Fixed
+
+- **`eventual_scope`: a call could be made after its scope was stopped.** Stopping a scope gives up the calls it
+  finds waiting. A call that became ready at that moment, because the call it waited for saw the stop and returned,
+  could be started instead of failing with `eventual_cancelled` or `eventual_timed_out`. A scope that has been
+  stopped now starts nothing more. Found by `make demo-try-catch-finally` on a slow CI runner; the new test fails
+  on 1.15.0 every time.
+
 ## [1.15.0] — 2026-12-11
 
 ### Added

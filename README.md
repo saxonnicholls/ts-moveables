@@ -732,6 +732,7 @@ Under load the figure that matters is a different one. With four quote threads, 
 - Deriving a row again publishes it even when nothing came out different, so a listener can be told of a change with no cell that differs, and `merge` treats that row as changed.
 - Listeners run on the writing thread. A slow one (a UI) should hand the change to a queue of its own; a conflating feed for that is not built yet.
 - `concurrent_table` does not move. A benchmark against a mutex and a `std::unordered_map` is not written yet.
+- Not with MSVC yet: the rule that gives a plain struct its columns uses snicholls-core's struct reflection, which MSVC does not compile (C1009), so the table's tests do not run there.
 
 **How it is tested.** 9 tests in the main suite for the table and 5 for the row contract, as C++20:
 

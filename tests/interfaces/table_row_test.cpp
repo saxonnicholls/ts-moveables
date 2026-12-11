@@ -13,7 +13,9 @@
 
 #include "../../TSMoveables/concepts/detect.hpp"
 
-#if TS_MOVEABLES_HAS_CONCEPTS && defined(__has_include)
+// Not with MSVC: snicholls-core's struct reflection, which gives a plain struct its columns, does not compile there
+// (C1009, macros nested too deeply)
+#if TS_MOVEABLES_HAS_CONCEPTS && defined(__has_include) && (!defined(_MSC_VER) || defined(__clang__))
 #if __has_include(<snicholls/core/sql_value.hpp>)
 #define TS_MOVEABLES_TEST_TABLE_ROW 1
 #endif
