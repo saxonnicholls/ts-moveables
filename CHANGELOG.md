@@ -9,6 +9,17 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.17.1] — 2026-12-11
+
+### Fixed
+
+- **A UDP send from two threads on one socket was refused on macOS.** There the kernel answers a send that meets
+  another thread in the same socket with EAGAIN (measured: one thread sending flat out is never refused, three are
+  refused most of the time). `udp_socket::send` and `send_to` now try such a send again at once, a bounded number
+  of times, and still never wait. It showed as a `udp_sender` with a heartbeat thread whose `ping()` or
+  `broadcast()` returned false now and then; 1.17.0 was tagged but never released for this reason.
+- A thread name longer than the kernel's limit is cut without the copy GCC warns about.
+
 ## [1.17.0] — 2026-12-11
 
 ### Added

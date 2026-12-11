@@ -536,6 +536,41 @@ void test_udp_channel_on_the_loop()
 
 #endif
 
+// Threads that send on one socket at the same instant do not refuse each other. macOS answers such a send with
+// EAGAIN, which the socket tries again at once; a reader that keeps up leaves no other reason for a refusal there.
+void test_udp_threads_share_a_socket()
+{
+    net::udp_socket in = net::udp_socket::bind("127.0.0.1", 0);
+    net::udp_socket out = net::udp_socket::bind("127.0.0.1", 0);
+    assert(out.connect(net::endpoint::of("127.0.0.1", in.local_port())));
+    std::atomic<bool> stop{false};
+    std::atomic<long> refused{0};
+    std::atomic<long> heard{0};
+    std::thread reader([&] {
+        char buffer[64];
+        while (!stop.load())
+            if (in.try_receive_from(buffer, sizeof buffer).size >= 0)
+                heard.fetch_add(1);
+    });
+    std::vector<std::thread> senders;
+    for (int t = 0; t != 3; ++t)
+        senders.emplace_back([&] {
+            const char datagram[27] = {};
+            for (int i = 0; i != 20000; ++i)
+                if (!out.send(datagram, sizeof datagram))
+                    refused.fetch_add(1);
+        });
+    for (auto& s : senders)
+        s.join();
+    stop.store(true);
+    reader.join();
+    assert(heard.load() > 0);
+#if defined(__APPLE__)
+    assert(refused.load() == 0);
+#endif
+    pass("udp_threads_share_a_socket");
+}
+
 } // namespace
 
 void run_udp_tests()
@@ -549,6 +584,7 @@ void run_udp_tests()
     test_udp_batches_go_out_and_come_in_in_order();
     test_udp_connected_socket_hears_only_its_peer();
     test_udp_sends_never_wait();
+    test_udp_threads_share_a_socket();
     test_udp_handles_move_without_double_closing();
     test_udp_ipv6();
     test_udp_interfaces_by_name_and_by_address();

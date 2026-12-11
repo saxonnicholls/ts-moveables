@@ -97,6 +97,7 @@
 #include <sys/uio.h>
 
 #include <atomic>
+#include <cerrno>
 #include <ctime>
 
 namespace snicholls {
@@ -281,6 +282,26 @@ inline int send_flags() noexcept
 #endif
 }
 
+// A send the kernel refused for a reason that says nothing about this datagram: a signal arrived, an earlier
+// datagram's error was waiting on a connected socket (ECONNREFUSED, which reading it clears), or another thread
+// was sending on the same socket at that instant. macOS answers that last one with EAGAIN (measured: one thread
+// sending flat out is never refused, three are refused most of the time), and a full buffer there is ENOBUFS.
+// Such a send is tried again at once, a bounded number of times, and never waited for; on Linux, where threads
+// do not refuse each other, EAGAIN is still a full buffer and a refusal.
+inline bool send_refused_in_passing(int error) noexcept
+{
+#if defined(__APPLE__)
+    return error == EINTR || error == ECONNREFUSED || error == EAGAIN;
+#else
+    return error == EINTR || error == ECONNREFUSED;
+#endif
+}
+#if defined(__APPLE__)
+constexpr int send_attempts = 512;      // clears three threads sending flat out on one socket, in microseconds
+#else
+constexpr int send_attempts = 8;
+#endif
+
 } // namespace detail
 
 // ------------------------------------------------------------------ the socket
@@ -394,12 +415,22 @@ public:
 
     bool send(const void* data, std::size_t size) const noexcept
     {
-        return ::send(fd_, data, size, detail::send_flags()) == static_cast<ssize_t>(size);
+        for (int attempt = 0;; ++attempt) {
+            if (::send(fd_, data, size, detail::send_flags()) == static_cast<ssize_t>(size))
+                return true;
+            if (attempt + 1 == detail::send_attempts || !detail::send_refused_in_passing(errno))
+                return false;
+        }
     }
 
     bool send_to(const void* data, std::size_t size, const endpoint& to) const noexcept
     {
-        return ::sendto(fd_, data, size, detail::send_flags(), to.data(), to.size()) == static_cast<ssize_t>(size);
+        for (int attempt = 0;; ++attempt) {
+            if (::sendto(fd_, data, size, detail::send_flags(), to.data(), to.size()) == static_cast<ssize_t>(size))
+                return true;
+            if (attempt + 1 == detail::send_attempts || !detail::send_refused_in_passing(errno))
+                return false;
+        }
     }
 
     // A batch in one system call where the kernel has one. To `to`, or to the connected destination when `to`
