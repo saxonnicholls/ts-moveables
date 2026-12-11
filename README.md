@@ -2000,7 +2000,7 @@ The unit tests are deliberately lightweight: plain `cassert`, no framework.
 make test    # build and run the unit tests
 make tsan    # the same tests under ThreadSanitizer
 make asan    # the same tests under Address + UB Sanitizers
-make demo    # build and run the demo (same code as the Xcode target)
+make demo    # build and run the demo
 make bench   # dependency-free throughput benchmarks (ring vs mutex/spin/cv baselines)
 make bench-compare   # head-to-head vs moodycamel (fetches its headers on demand; not a dependency)
 
@@ -2018,7 +2018,16 @@ scripts/run_test.sh --all -- CXX=clang++ STD=c++20
 scripts/run_demo.sh --list            # the names; --help for the rest
 ```
 
-The Xcode project builds the same demo (`main.cpp`).
+### Xcode
+
+```sh
+make xcode   # generate the Xcode project from CMakeLists.txt and open it
+```
+
+The project is generated, not kept in the repository, so it cannot fall behind: it is written to `build-xcode/`
+by CMake's Xcode generator and has every CMake target (the unit tests, the demos, the benchmarks) with the headers
+in the navigator. A build in Xcode runs CMake again when `CMakeLists.txt` has changed; run `make xcode` again after
+adding a header, so that it appears in the navigator.
 
 ### CMake
 

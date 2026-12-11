@@ -199,6 +199,15 @@ install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/ts_moveablesConfigVersion.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ts_moveables)
 
+# In Xcode (`make xcode`, or cmake -G Xcode) the headers are in the navigator, in their folders. An INTERFACE library
+# has no sources of its own for a generator to show, so they are listed on a target that builds nothing. The list
+# is read from the folders each time CMake runs, and the generated project runs CMake again when this file changes.
+if(TS_MOVEABLES_TOP_LEVEL AND CMAKE_GENERATOR STREQUAL "Xcode")
+    file(GLOB_RECURSE TS_MOVEABLES_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/TSMoveables/*.hpp")
+    add_custom_target(ts_moveables_headers SOURCES ${TS_MOVEABLES_HEADERS})
+    source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/TSMoveables" PREFIX "TSMoveables" FILES ${TS_MOVEABLES_HEADERS})
+endif()
+
 # One copy of snicholls-core per build. Only the top-level project asserts it, last, after everything has been added;
 # a consumer that adds ts-moveables makes the same call at the end of its own CMakeLists.txt.
 if(TS_MOVEABLES_TOP_LEVEL)

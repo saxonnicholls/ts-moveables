@@ -6,7 +6,8 @@
 #   make test    build and run the unit tests
 #   make tsan    build and run the unit tests under ThreadSanitizer
 #   make asan    build and run the unit tests under Address+UB Sanitizers
-#   make demo    build and run the demo (same code as the Xcode target)
+#   make demo    build and run the demo
+#   make xcode   generate the Xcode project from CMakeLists.txt and open it
 #   make demo-eventual  blocking functions called without blocking: composition, a report, errors, a pool of one
 #   make demo-try-catch-finally  catch and finally for calls that have not happened yet: every kind of failure
 #   make demo-portfolio-table    a multi-currency portfolio as tables that never block; ticks a second, latency
@@ -731,8 +732,16 @@ check-amalgamate: single-include | build
 check: check-msvc check-tests check-version
 	python3 third_party/tooling/scripts/single_include.py --check
 
+# The Xcode project is generated from CMakeLists.txt, never kept: every CMake target is in it (tests, demos,
+# benchmarks), the headers are in the navigator, and it runs CMake again by itself when CMakeLists.txt changes.
+XCODE_DEPLOYMENT_TARGET ?= 13.0
+xcode:
+	cmake -G Xcode -B build-xcode -DCMAKE_OSX_DEPLOYMENT_TARGET=$(XCODE_DEPLOYMENT_TARGET)
+	open build-xcode/ts_moveables.xcodeproj
+
 clean:
 	rm -rf build
 
 .PHONY: demo-try-catch-finally demo-portfolio-table bench-table demo-browser-clock demo-transports bench-transport bench-transport-scaling
+.PHONY: xcode
 .PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard bench-hazard-docker demo-eventual demo-lz-tree bench-eventual test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean

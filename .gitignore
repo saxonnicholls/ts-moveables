@@ -1,6 +1,7 @@
 # Build output from the Makefile and CMake
 build/
 build-cmake/
+build-xcode/
 
 # Cargo output of the tokenizer's Rust baselines (its Cargo.lock is committed)
 scripts/tokenizer/rust_baselines/target/

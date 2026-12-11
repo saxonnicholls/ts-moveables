@@ -9,6 +9,13 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+### Changed
+
+- **The Xcode project is generated from `CMakeLists.txt`** by `make xcode`, into `build-xcode/`, with every CMake
+  target and the headers in their folders. The project that was kept in the repository listed the headers where
+  they were before they were sorted into folders, had no path to snicholls-core, and asked for a signing
+  certificate; it is removed.
+
 ## [1.17.3] — 2026-12-12
 
 ### Fixed
