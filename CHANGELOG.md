@@ -9,6 +9,14 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.17.2] — 2026-12-12
+
+### Fixed
+
+- The retry of 1.17.1 gives up the rest of its time slice after sixteen tries at once: on a machine with fewer
+  cores than sending threads the thread holding the socket may not be running, and trying at once only spun.
+  1.17.1 was never tagged; its own test showed this on the macOS runners.
+
 ## [1.17.1] — 2026-12-11
 
 ### Fixed
