@@ -523,6 +523,14 @@ build/eventual_bench: benchmarks/eventual_bench.cpp $(HEADERS) | build
 bench-eventual: build/eventual_bench
 	./build/eventual_bench
 
+# concurrent_table against the tables written by hand: one mutex and a map, a shared_mutex and a map, a mutex for
+# each row. Quotes from 1 to 8 threads, on one row, with readers, and column updates alone and under load.
+build/table_bench: benchmarks/table_bench.cpp $(HEADERS) | build
+	$(CXX) $(CORE_INC) -ITSMoveables -std=c++20 -O3 -DNDEBUG -pthread benchmarks/table_bench.cpp -o $@ $(LDLIBS)
+
+bench-table: build/table_bench
+	./build/table_bench
+
 # Hazard pointers (concurrent/hazard_pointer.hpp) and the structures built on them. Their tests are in the main
 # suite (and so under `make tsan` and `make asan`). The demo is C++17 and verifies itself. The benchmark compares
 # with Boost (Lockfree, concurrent_flat_map) when its headers are found (BOOST_INC to say where), moodycamel (benchmarks/third_party), and
@@ -683,5 +691,5 @@ check: check-msvc check-tests check-version
 clean:
 	rm -rf build
 
-.PHONY: demo-try-catch-finally demo-portfolio-table
+.PHONY: demo-try-catch-finally demo-portfolio-table bench-table
 .PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard bench-hazard-docker demo-eventual demo-lz-tree bench-eventual test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean

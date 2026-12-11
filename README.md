@@ -718,6 +718,37 @@ Latency of one quote by handle, with the two readings of the clock that measure 
 
 Under load the figure that matters is a different one. With four quote threads, an FX thread (400 ticks) and a thread changing the hedge ratio and the benchmark (200 changes), each of those 600 deriving all 2,000 rows, a reader, and a listener counting every changed cell, the demo takes 2 million quotes in 1.2 seconds: 1.7 million a second. That is a twelfth of the single-thread figure, and the reasons are in what it is doing: every quote goes through a signal, whose emit takes a mutex; every change updates a table of five rows and then a table of one row, which all four threads meet on; and the listener compares 14 cells of every change. Meanwhile the reader took over 100 million consistent rows, none torn; no quote was lost; and every table agreed with the one it listens to.
 
+**Against the tables written by hand.** `make bench-table`: the same 2,000 positions and the same derivation on four tables. macOS, Apple Clang `-O3`, on the development machine (32 threads); millions a second unless it says otherwise. Every run is checked: no quote lost, every row derived with the last book.
+
+| Quotes a second, each thread on many rows | 1 thread | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| `concurrent_table` | 19.2 | 13.2 | 26.6 | 51.9 |
+| a mutex for each row, a `shared_mutex` for the book | 15.9 | 2.3 | 2.2 | 2.3 |
+| a `shared_mutex` and a `std::unordered_map` | 20.7 | 1.6 | 0.6 | 0.7 |
+| one `std::mutex` and a `std::unordered_map` | 44.0 | 5.6 | 3.8 | 4.0 |
+
+| | 8 threads on one row | 4 writing and 4 reading: quotes | reads |
+|---|---:|---:|---:|
+| `concurrent_table` | 6.4 | 28.2 | 145.6 |
+| a mutex for each row | 4.2 | 1.0 | 40.6 |
+| a `shared_mutex` and a map | 2.2 | 0.3 | 0.4 |
+| one mutex and a map | 13.2 | 2.0 | 3.9 |
+
+| A column update (the book changes, all 2,000 rows derived again) | alone, ns a row | with 4 quote threads, ns a row | quotes a second meanwhile | the longest one quote took |
+|---|---:|---:|---:|---:|
+| `concurrent_table` | 45 | 46 | 14.4 | 74 microseconds |
+| a mutex for each row | 18 | 23 | 1.1 | 4,515 microseconds |
+| a `shared_mutex` and a map | 5 | 8 | 0.5 | 2,255 microseconds |
+| one mutex and a map | 5 | 6 | 1.7 | 2,898 microseconds |
+
+What these say, the unflattering parts included:
+
+- **With one thread, a mutex nobody else wants is faster:** 44 million quotes a second against 19. An uncontended lock costs almost nothing, and `concurrent_table` pays for publishing 18 atomic words and for calling `derive` through a `std::function`. If one thread writes and nobody reads, use a plain container.
+- **With two threads or more it is the other way round, by 4 to 40 times.** The locked tables stop scaling at one thread and get slower; `concurrent_table` goes from 13 to 52 million a second between 2 and 8 threads. (Its own step down from 1 thread to 2 is the rows moving between cores: a row last written by another core has to be fetched from it.)
+- **Readers do not slow writers, and are not slowed:** 146 million reads a second beside 28 million quotes.
+- **Eight threads on one row is the case a single mutex wins,** 13 million against 6: a change that finds its row held allocates a node, where a lock just waits a moment. Changes that meet are still published together, and no thread waits.
+- **A column update alone costs ten times a plain loop under a lock:** 45 ns a row against 5, because each row is published through its own gate. What that buys is in the last two columns: while the column changes, quotes keep arriving at 14 million a second and the slowest of them takes 74 microseconds. Under a lock they wait for the whole column, 2 to 4.5 milliseconds.
+
 **What "never blocks" does not promise.**
 
 - A change left on a held row is applied when its holder gets to it. That is at once, unless the operating system has taken that thread off its core; the thread that left it is free either way.
@@ -731,7 +762,8 @@ Under load the figure that matters is a different one. With four quote threads, 
 - A change that finds its row held allocates one small node; a row that is not trivially copyable allocates a copy at each update.
 - Deriving a row again publishes it even when nothing came out different, so a listener can be told of a change with no cell that differs, and `merge` treats that row as changed.
 - Listeners run on the writing thread. A slow one (a UI) should hand the change to a queue of its own; a conflating feed for that is not built yet.
-- `concurrent_table` does not move. A benchmark against a mutex and a `std::unordered_map` is not written yet.
+- `concurrent_table` does not move.
+- Three costs the benchmark shows, not yet worked on: the single-thread quote (the `std::function` call and 18 atomic words), the column update's 45 ns a row, and the node allocated when a change finds its row held.
 - Not with MSVC yet: the rule that gives a plain struct its columns uses snicholls-core's struct reflection, which MSVC does not compile (C1009), so the table's tests do not run there.
 
 **How it is tested.** 9 tests in the main suite for the table and 5 for the row contract, as C++20:

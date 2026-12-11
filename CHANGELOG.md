@@ -28,8 +28,14 @@ git tag, and `make check-version` fails if those three ever disagree.
     cell itself with an overloaded set (`row_visit`).
   - **Cost** (`make demo-portfolio-table`, a row of 18 columns): a quote by handle 49 ns, by key 70 ns, a read 6 ns;
     a column update 150 ns a row with two listening tables.
+  - **Against tables with locks** (`make bench-table`): 52 million quotes a second from 8 threads against 2 to 4
+    million for a mutex and a map, a `shared_mutex` and a map, and a mutex for each row; 146 million reads a second
+    beside 28 million quotes. A single mutex is faster with one thread (44 against 19) and with eight threads on
+    one row (13 against 6), and a column update alone costs 45 ns a row against 5; under load the table keeps
+    taking 14 million quotes a second through a column update, where the locked tables make a quote wait 2 to 4.5
+    milliseconds.
   - 14 tests; `make demo-portfolio-table` in CI. Not done: removing rows, a conflating feed for slow listeners, a
-    moveable form, a benchmark against a mutex and a map.
+    moveable form, MSVC (snicholls-core's struct reflection does not compile there).
 
 ### Fixed
 
