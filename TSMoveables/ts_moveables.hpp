@@ -26,6 +26,7 @@
 #include "concurrent/mpmc_queue.hpp"                   // IWYU pragma: export
 #include "concurrent/disruptor.hpp"                    // IWYU pragma: export
 #include "concurrent/seqlock.hpp"                      // IWYU pragma: export
+#include "concurrent/latest_board.hpp"                 // IWYU pragma: export (the freshest value for each key)
 #include "concurrent/hazard_pointer.hpp"               // IWYU pragma: export
 #include "interfaces/hazard_reclamation.hpp"           // IWYU pragma: export
 #include "interfaces/hazard_reclamation_conformance.hpp" // IWYU pragma: export
@@ -43,6 +44,8 @@
 #include "concurrent/parallel_for.hpp"                 // IWYU pragma: export
 #include "concurrent/task_graph.hpp"                   // IWYU pragma: export
 #include "net/tcp.hpp"                                 // IWYU pragma: export
+#include "net/endpoint.hpp"                            // IWYU pragma: export (an address and a port, resolved once)
+#include "net/udp.hpp"                                 // IWYU pragma: export (datagrams, unicast and multicast)
 #include "utils/constexpr_for.hpp"                    // IWYU pragma: export (forwards to snicholls-core)
 #include "event/loop.hpp"                   // IWYU pragma: export (self-disables on Windows)
 #include "event/time_master.hpp"                  // IWYU pragma: export (a scheduler on it)

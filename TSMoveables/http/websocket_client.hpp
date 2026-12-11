@@ -258,6 +258,9 @@ public:
     template <typename F> void on_message(F&& f) { c_->on_message.connect(std::forward<F>(f)); }
     template <typename F> void on_open(F&& f)    { c_->on_open.connect(std::forward<F>(f)); }
     template <typename F> void on_close(F&& f)   { c_->on_close.connect(std::forward<F>(f)); }
+    // The peer pinged, with this payload. The answer is sent for you; this is
+    // for a client that wants to know the far end is asking - a heartbeat.
+    template <typename F> void on_ping(F&& f)    { c_->on_ping.connect(std::forward<F>(f)); }
 
     // Start connecting. Returns false only if the URL is not one we understand -
     // a refused connection is not a failure here, it is the first attempt.
@@ -433,6 +436,7 @@ private:
         moveable_signal<const ws_message&> on_message;
         moveable_signal<> on_open;
         moveable_signal<ws_client_status> on_close;
+        moveable_signal<const std::string&> on_ping;
 
         moveable_atomic_uint64_t n_connects{0};
         moveable_atomic_uint64_t n_reconnects{0};
@@ -658,6 +662,7 @@ private:
         {
             if (control) {
                 if (op == ws_opcode::ping) {
+                    on_ping(payload);
                     queue_out(ws_opcode::pong, std::move(payload));
                 } else if (op == ws_opcode::close) {
                     // Echo the close, then go. A peer close is not a failure,

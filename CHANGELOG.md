@@ -9,6 +9,61 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.17.0] — 2026-12-11
+
+### Added
+
+- **Message transports on snicholls-core's `message_transport` contract** (C++20, POSIX; not in the single header):
+  a sender and a receiver of whole messages, the same interface over every carrier, as a concept and behind core's
+  pure virtual twin. Every one passes core's conformance kit.
+  - **`net/udp_messages.hpp`**: `udp_sender`, `udp_receiver`, one datagram a message, to a multicast group or a
+    host. Sends lock nothing and never wait; the receiver's thread is placed by its options and can spin.
+  - **`net/tcp_messages.hpp`**: `tcp_sender` (a publisher its subscribers connect to), `tcp_receiver`. A broadcast
+    is written from the calling thread; a subscriber that falls behind misses messages, counted, and delays nobody.
+  - **`http/ws_messages.hpp`**: `ws_sender`, `ws_receiver` over the HTTP server and the WebSocket client.
+  - **A handler given at construction** is called directly, with messages and (if it takes them) events;
+    `connect(slot)` adds listeners at run time. Typed values through core's typed layer and any value codec.
+  - **Heartbeats:** `ping()`, answered by every peer; `peers()` on both sides has when each was last seen and the
+    round trip. `heartbeat` and `lost_after` report and close a subscriber that stops answering; `silent_after`
+    reports a feed that has gone quiet.
+  - **Statistics:** connections, messages, bytes, dropped, last message, last heard; events and megabytes a second
+    over any interval.
+  - **In a few lines:** `net::udp_publish` / `udp_subscribe`, `net::tcp_publish` / `tcp_subscribe`,
+    `http::ws_publish` / `ws_subscribe`.
+- **`net/packed_messages.hpp`**: `packed_sender`, `packed_receiver` and `unpacked(handler)`: many small messages in
+  one datagram or one write. Measured on Linux: 8.5 million quotes a second over UDP and 13.6 million over TCP,
+  against 0.5 and 0.2 million one to a system call.
+- **`net/buffered_messages.hpp`**: `buffered_sender` and `buffered_receiver`, a queue on either side of any
+  transport, with what happens when it is full as a policy: refuse, drop the oldest, or keep the latest by key.
+- **`net/transport.hpp`**: `net::sender<Carrier, Buffering, Packing>` and `net::receiver<...>`, one type over
+  every carrier (`udp`, `tcp`, `websocket`, `memory`), with a queue (`buffered`) and packing (`packed_together`)
+  chosen at compile time and everything else in `transport_options`. `make_receiver<Carrier>(options, handler)`.
+- **`net/lanes.hpp`**: `lanes_sender` and `lanes_receiver`, several connections side by side as one transport, set
+  by `transport_options::lanes` (0: one for every two cores). Order is in turn, by key, or strict (a 64-bit number
+  on each message). Measured on Linux, sixteen cores: 4.8 GB/s on one lane, 24.9 GB/s on eight with 64 KiB
+  messages, 26.8 GB/s with 1 MiB messages.
+- **A queue's limit in bytes** as well as in messages (`buffer_options::max_bytes`, 1 GiB by default), with its
+  depth in both in `buffered()` and `statistics()`. The policy and the statistics are core's.
+- **`concurrent/latest_board.hpp`** (C++17, in the single header): the freshest value for each key, a seqlock a
+  slot: `publish`, `read`, and `drain` for what changed. For quotes: a stale one is overwritten, never delivered.
+- **`net/udp.hpp`** (C++17, in the single header): `udp_socket`, IPv4 and IPv6, multicast by group, by source and
+  by interface name or address; sends that never wait; `send_many` and `receive_many`, one system call for a batch
+  on Linux; receives that do not wait, for a thread that spins; kernel arrival times; `udp_channel` on the event
+  loop.
+- **`net/endpoint.hpp`** (C++17, in the single header): an address and port resolved once, parsed from
+  `"239.1.1.7:31337"`, and forced to IPv4 or IPv6 with `ip_version`. `tcp_stream::connect` takes a family.
+- **`concurrent/thread_placement.hpp`** (C++20, on snicholls-core): a thread's name, cores and priority, with a
+  report of what the operating system did; `placed_thread`.
+- `websocket_client::on_ping`: told when the peer pings (the answer is still sent for you).
+- `make demo-transports` and `make demo-browser-clock` (in CI): a quote feed over every carrier, and a React clock
+  in a browser fed over WebSocket (`scripts/browser_clock.sh` starts the server and opens the page).
+- `make bench-transport`, `make bench-transport-scaling`, and `benchmarks/transport_link.cpp`: a two-ended tool that
+  measures the round trip between two machines on your own network.
+
+### Changed
+
+- snicholls-core is pinned at v0.30.0 (was v0.29.2), for its `message_transport` contract.
+
 ## [1.16.0] — 2026-12-11
 
 ### Added

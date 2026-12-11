@@ -1611,6 +1611,335 @@ allreduce, so **GPT-2 small (124M floats, 0.5 GB) takes about 7.6 s per allreduc
 bytes four to six times faster than a 1 Gbit/s link can. Sending bfloat16
 gradients would halve both; that variant is not built.
 
+## Messages over any carrier: UDP, TCP, WebSocket, in memory
+
+A desk publishes quotes and subscribers listen. Whether the quotes leave by UDP multicast, by TCP, by WebSocket or
+inside the process is a line of configuration: the code that publishes and the code that listens are written once,
+against one contract, and never learn which.
+
+```cpp
+#include "net/udp_messages.hpp"
+
+auto quotes = net::udp_publish("239.1.1.7:31337");              // a multicast group on the internal network
+quotes.broadcast("AUDUSD 0.6512 0.6514");                       // one system call, never waits
+
+auto feed = net::udp_subscribe("239.1.1.7:31337", [](std::string_view message, const peer_address& from) {
+    std::cout << from.to_string() << ": " << message << "\n";
+});
+```
+
+Or with the carrier in the type and everything else in one value, the same for every carrier
+(`net/transport.hpp`):
+
+```cpp
+net::transport_options feed;
+feed.address = "239.1.1.7:31337";
+
+net::sender<net::udp> quotes(feed);                                     // udp, tcp, websocket or memory
+auto listener = net::make_receiver<net::udp>(feed, on_quote);
+
+net::sender<net::tcp, net::buffered> orders(where);                     // a queue on this end
+net::sender<net::udp, net::unbuffered, net::packed_together> ticks(feed);  // many quotes a datagram
+```
+
+The carrier, whether an end has a queue, and whether messages are packed change a program's shape, so they are
+chosen when it is compiled and cost nothing when not asked for. Where, how many connections side by side, their
+order, how much the queue may hold, where the threads run and how often to ping are fields of `transport_options`.
+
+`net::tcp_publish` / `net::tcp_subscribe` and `http::ws_publish` / `http::ws_subscribe` are the same two lines for
+the other carriers. Everything those two lines choose for you is an option on the full form
+(`net::udp_sender_options`, `net::udp_receiver_options`, and the TCP and WebSocket equivalents).
+
+The contract is snicholls-core's `message_transport` (`snicholls/core/concepts/message_transport.hpp`): a concept
+for a choice made at compile time and a pure virtual twin (`transport_sender<S>`, `transport_receiver<S>`) for one
+made at run time, with adapters both ways, an in-memory implementation for tests, and one conformance kit. Every
+carrier here passes that kit, as itself and behind the virtual interface. C++20, POSIX; not in the single header.
+
+| A sender | |
+|---|---|
+| `open()` / `close()` | `false` and `error()` if it could not open |
+| `broadcast(message)` | to every peer; never waits; `false` if nobody took it |
+| `send(message, peer)` | to one peer, named as `peers()` names it |
+| `ping()` | asks every peer to answer |
+
+| A receiver | |
+|---|---|
+| a handler, given at construction | called directly with each message: no `std::function`, so it inlines |
+| `connect(slot)` | a listener added at run time, any number, any thread |
+
+| Both | |
+|---|---|
+| `statistics()` | connections, messages, bytes, dropped, pings and pongs, when a message last came, when anything last came; `rate_since(earlier)` gives messages (events) and megabytes a second over an interval |
+| `peers()` | each peer: its address, its totals, when it was last seen, the round trip of its last ping |
+| `connect_events(slot)` | opened, peer joined, peer left, lost, error, ping, pong, closed |
+
+A message is any of core's byte types: `std::string_view` (nothing is copied), `std::string`,
+`std::span<const std::byte>`, `std::vector<std::uint8_t>`. Binary goes as it is.
+
+### The carriers
+
+| | A message is | Arrives | Use it for |
+|---|---|---|---|
+| **UDP** `net/udp_messages.hpp` | one datagram | whole or not at all; may be lost, repeated or reordered | quotes to many listeners on an internal network: multicast, nothing waits for a slow listener |
+| **TCP** `net/tcp_messages.hpp` | four bytes of length, then the message | every one, in order, or the connection closes | orders, fills, anything that must not be lost; networks without multicast |
+| **WebSocket** `http/ws_messages.hpp` | one binary frame | as TCP | browsers; subscribers behind proxies |
+| **in memory** (core) | a function call | at once, on the sender's thread | tests, with messages dropped, repeated and reordered on request |
+
+UDP sends lock nothing and allocate nothing. A TCP broadcast is written from the thread that calls it, one system
+call a subscriber; what the kernel will not take is written later by the sender's event loop (epoll or kqueue), and
+a subscriber that falls too far behind misses messages, which are counted, and never delays the others. The UDP and
+TCP receivers have one thread each, placed where you say, and with `spin` it never sleeps.
+
+### WebSocket is for browsers
+
+WebSocket is here for one reader: a browser, which can open neither a TCP nor a UDP socket, and for subscribers
+that reach the publisher through proxies. A React front end subscribes to the same publisher code that feeds a
+strategy over UDP: the carrier is one word in the type. It will always be the slow one (every frame goes through the
+HTTP server's loop, about 100 µs and 200,000 messages a second), and that is far more than a screen can draw, so
+nothing here tries to make it faster: no lanes, no packing of its own.
+
+What a screen wants is the freshest value, not every value. Put the conflation in front of the sender and the
+browser gets the newest quote of each instrument at whatever rate it can take:
+
+```cpp
+latest_board<quote> board(instruments);                         // the feed writes here: board.publish(i, q)
+
+net::sender<net::websocket> screen(where);                      // ws://host:port/feed for the page
+// every 50 ms, on a timer: only what changed since the last look
+board.drain([&](std::size_t, const quote& q) { screen.broadcast(bytes_of(q)); });
+```
+
+`scripts/browser_clock.sh` is this as a program: it builds the demo, starts its server and opens the page, a React
+clock and a table of quotes (`scripts/browser_clock.sh 9000` for another port; Ctrl-C stops it).
+`make demo-browser-clock` is the same program checking itself without a browser.
+
+or, with nothing to schedule, a queue that keeps one quote an instrument:
+`net::sender<net::websocket, net::buffered>` with `buffer.when_full = keep_latest` and a `key`.
+
+### A handler with no erasure, typed values, and events
+
+```cpp
+struct quote { std::uint64_t sequence; std::uint32_t instrument, venue; double bid, ask; };
+
+net::tcp_receiver feed(options, overloaded{
+    make_typed_handler<quote>(raw_value_codec{}, [&](const quote& q, const peer_address&) { book.update(q); }),
+    [&](const transport_event& e) { log(enum_name(e.kind), e.peer.to_string()); }});
+
+typed_sender<quote, raw_value_codec, net::tcp_sender<>> out{net::tcp_sender<>(where)};
+out.broadcast(q);                                               // a quote, not bytes
+```
+
+The handler is a template parameter of the receiver, so a message reaches your code through no `std::function`
+and no virtual call. A codec is any class with `encode(const T&, std::string&)` and `decode<T>(std::string_view)`:
+the family's existing value codecs fit as they are. `raw_value_codec` is the bytes of a plain struct, which is the
+fastest there is and right between programs of one architecture.
+
+### Heartbeats
+
+`ping()` asks every peer to answer. Afterwards the sender's `peers()` has each one with when it last answered and
+the round trip, and each receiver has the sender with when it was last heard: both sides know the other is there.
+With `heartbeat` set the sender pings by itself, and a subscriber that stops answering for `lost_after` is reported
+lost (and, on TCP, closed: a connection can stay open for hours after the machine behind it has gone). A receiver's
+`silent_after` reports a feed that has gone quiet, which with a pinging sender tells a quiet market from a dead feed.
+A heartbeat is never counted or delivered as a message.
+
+### Many small messages: packing (`net/packed_messages.hpp`)
+
+A system call costs about the same whether it carries 32 bytes or 1,400, so one quote a datagram spends everything
+in the kernel. Pack what belongs together and flush:
+
+```cpp
+net::packed_sender out(net::udp_sender<>(to));
+for (const quote& q : tick) out.broadcast(bytes_of(q));
+out.flush();                                                    // one datagram for the tick
+
+net::udp_receiver in(from, net::unpacked([&](std::string_view one, const peer_address&) { on_quote(one); }));
+```
+
+### A queue on either side (`net/buffered_messages.hpp`)
+
+```cpp
+net::buffer_options latest;
+latest.when_full = net::buffer_policy::keep_latest;             // one queued quote an instrument: the newest
+latest.key = [](std::span<const std::byte> m) { return instrument_of(m); };
+net::buffered_receiver feed(net::udp_receiver<>(from), latest, slow_model);
+```
+
+`buffered_receiver` puts a queue between the socket's thread and a slow handler; `buffered_sender` between a
+publishing thread and the system call. Both are transports themselves, around any transport. What happens when the
+queue is full is the decision that matters: `refuse` (orders: nothing accepted is lost, and the caller is told),
+`drop_oldest`, or `keep_latest` by key (quotes: a newer one replaces the older where it waits). The queues are the
+library's own `circular_buffer` and `mpmc_queue`.
+
+A queue is full at `capacity` messages or at `max_bytes` of them (1 GiB unless you say), whichever comes first;
+`buffered()` reports its depth in messages and bytes, and `statistics()` has it as `queued` and `queued_bytes`.
+
+### The freshest value for each key (`concurrent/latest_board.hpp`)
+
+For quotes there is something better than a queue. A quote is worth nothing once the next one for the same security
+arrives, so keep one slot a security and overwrite it:
+
+```cpp
+latest_board<quote> board(instruments);
+board.publish(q.instrument, q);                                 // the feed's thread: overwrites, never waits
+const quote now = board.read(instrument);                       // any thread: the freshest, whole
+board.drain([&](std::size_t instrument, const quote& q) { model.update(instrument, q); });   // only what changed
+```
+
+A seqlock on each slot: the writer never waits, a reader never blocks it, a stale quote is never delivered, and the
+memory is the number of keys whatever the feed does. C++17, in the single header.
+
+### Lanes: several connections side by side (`net/lanes.hpp`)
+
+One connection moves what one core can copy. `transport_options::lanes` opens that many, on consecutive ports from
+the address, and sets them up and closes them for you:
+
+```cpp
+net::transport_options bulk;
+bulk.address = "10.0.0.5:31400";
+bulk.lanes = 8;                                                 // 0: one for every two cores of this machine
+net::sender<net::tcp> out(bulk);                                // eight threads may broadcast through it at once
+```
+
+| Order across lanes | How | Cost |
+|---|---|---|
+| in turn | nothing set | none; no order between lanes. For blocks that say where they belong |
+| by key | `key` returns the same number for messages that must stay in order | none: a key always takes the same lane. For quotes, the instrument |
+| strict | `strict = true` on both ends | a 64-bit number on each message and a lock at the receiver; one slow lane holds back the rest |
+
+Without `strict` the receiver's handler is called from every lane's thread at once.
+
+### How much do I need? Sizing
+
+`make bench-transport-scaling`: one sender and one receiver through `net::sender<net::tcp>`, as many sending
+threads as lanes. Linux (Ubuntu 24.04 in Docker, GCC 13, sixteen cores of an Intel Xeon W-3245 shared with other
+work, 2026-12-11), loopback.
+
+| Lanes | TCP, 64 KiB messages | TCP, 1 MiB messages | UDP, 1,400 bytes |
+|---|---|---|---|
+| 1 | 4.8 GB/s | 6.1 GB/s | 0.6 GB/s |
+| 2 | 8.9 | 10.1 | 1.2 |
+| 4 | 16.4 | 19.4 | 2.0 |
+| **8** | **24.9** | **26.8** | **3.1** |
+| 16 | 20.4 | 20.5 | 1.6 |
+| 32 | 18.8 | 16.7 | 0.3 |
+| 64 | 15.6 | 14.2 | 0.6 |
+
+To estimate what you need:
+
+1. **Work out bytes a second**: messages a second times their size.
+2. **The network is usually the limit.** A 1 Gb/s network carries 0.125 GB/s, 10 Gb/s 1.25, 25 Gb/s 3.1,
+   100 Gb/s 12.5. On 10 Gb/s one lane is already more than the wire takes.
+3. **A lane carries about 5 GB/s of large messages** and needs one core at each end. Lanes scale almost in step
+   until there is a lane for every two cores of the smaller machine, and more than that is slower: 64 lanes here
+   carry less than 8. `lanes = 0` asks for that number. Thousands of connections are for thousands of subscribers,
+   not for throughput between two machines.
+4. **Small messages are limited by calls, not bytes.** One message a system call is about 0.2 to 0.5 million a
+   second on any carrier. Pack them (`net::packed_together`) and a datagram carries forty: 8.5 million quotes a
+   second over UDP, 13.6 million over TCP.
+5. **Latency:** a receiver that sleeps is woken in about 20 µs; one that spins (`spin`) answers in 3 µs over UDP and
+   6 µs over TCP, and takes a core.
+6. **Memory:** each TCP connection can hold its socket buffers in the kernel (a few hundred kilobytes each way) and
+   up to `write_ahead_bytes` (8 MiB) in the sender for a subscriber that has fallen behind; a queue holds what its
+   limits allow.
+7. **Descriptors:** each lane is one at each end, and a publisher uses one a subscriber. A login shell usually
+   allows 1,024 (`ulimit -n`); a service with many subscribers should raise it.
+
+Loopback has no wire, so these are ceilings for the software and the memory. What you get is the lower of this and
+your network.
+
+To measure your own network instead of estimating it, `make build/transport_link` and run it on two machines: one
+sends, the other sends everything back, and the first reports the round trip time and the megabits a second that
+made the trip.
+
+```
+far machine:    ./build/transport_link far  tcp <near machine's address> 31400
+near machine:   ./build/transport_link near tcp <far machine's address>  31400 [bytes] [seconds] [lanes]
+```
+
+A wired gigabit network carries 125 MB/s at the very most; Wi-Fi carries a small and variable fraction of what it
+claims, and a round trip between two machines on the same Wi-Fi crosses the air four times.
+
+### What it carries
+
+`make bench-transport`: one sender, one receiver, loopback. Linux (Ubuntu 24.04 in Docker, GCC 13, eight cores of
+an Intel Xeon W-3245 shared with other work, 2026-12-11). Loopback has no wire: this compares the software.
+
+| | Median latency | 99th | A second | MB/s |
+|---|---|---|---|---|
+| in memory | 0.1 µs | 0.1 µs | 15,000,000 quotes | 480 |
+| UDP, sockets written by hand | 27.6 µs | 162 µs | 460,000 quotes | 15 |
+| UDP | 21.6 µs | 167 µs | 444,000 quotes | 14 |
+| UDP, receiver spinning | 2.9 µs | 10 µs | 489,000 quotes | 16 |
+| **UDP, packed** (43 quotes a datagram) | 2.9 µs | 9 µs | **8,500,000 quotes** | 273 |
+| UDP, 1,400-byte messages | 3.1 µs | 11 µs | 410,000 messages | 573 |
+| TCP | 26.4 µs | 173 µs | 216,000 quotes | 7 |
+| TCP, receiver spinning | 6.0 µs | 23 µs | 195,000 quotes | 6 |
+| **TCP, packed** | 8.5 µs | 48 µs | **13,600,000 quotes** | 436 |
+| **TCP, 64 KiB messages** | 21.4 µs | 153 µs | 51,000 messages | **3,360** |
+| WebSocket | 137 µs | 340 µs | 202,000 quotes | 6.5 |
+| UDP, a queue on both sides | 205 µs | 583 µs | 317,000 quotes | 10 |
+
+- A quote is 32 bytes. Latency is one quote at a time, from just before the send to inside the handler.
+- **The library costs nothing over sockets written by hand**, and a receiver that spins takes the median from 22 µs
+  to 3 µs: the difference is one thread being woken.
+- **Megabytes a second is calls a second times bytes a call.** One quote a call is a few megabytes whatever the
+  carrier; packed, the same calls carry forty times as many, and TCP with large messages is 3.4 GB/s on one
+  connection.
+- A typed quote through `raw_value_codec` measures the same as raw bytes.
+- A queue adds a wake-up on each side it is on, unless that side spins: use one where the handler is slow, not
+  where latency is what matters.
+- WebSocket hands each message to the server's loop thread; it is there for browsers, and is not tuned further.
+- A handler given at construction costs 2 ns a message; one slot added with `connect()` costs 33 ns.
+
+`make demo-transports` runs a quote feed through all of it and checks every number it prints.
+
+## UDP sockets (`net/udp.hpp`) and addresses (`net/endpoint.hpp`)
+
+The floor under the UDP transport, for code that wants the socket itself. C++17, POSIX, in the single header.
+
+```cpp
+auto in = net::udp_socket::bind("", 31337, {.reuse_address = true});    // C++20 for the designated initialiser
+in.join("239.1.1.7", "10.0.0.5");                                       // a group, on an interface by address or name
+net::udp_batch got(64);
+const std::size_t n = in.receive_many(got, 100ms);                      // every datagram waiting, one system call on Linux
+
+auto out = net::udp_socket::open();
+out.multicast_interface("10.0.0.5");
+out.connect(net::endpoint::parse("239.1.1.7:31337"));
+out.send(&quote, sizeof quote);                                         // never waits
+```
+
+- IPv4 and IPv6; `net::ip_version::v4` or `v6` forces one when a name resolves to both (`tcp_stream::connect` takes
+  the same).
+- Multicast by group, by one source (`join_source`), by interface address or name; TTL, loop, outgoing interface.
+- Sends never wait: a full buffer returns `false`. `send_many` and `receive_many` are one system call for a batch on
+  Linux (`sendmmsg`, `recvmmsg`).
+- `try_receive_from` and `try_receive_many` do not wait at all, for a thread that spins.
+- `udp_options::timestamps` gives the kernel's arrival time of each datagram; `busy_poll_us` asks Linux to poll the
+  network card before sleeping; `traffic_class` sets the DSCP.
+- `udp_channel` is the same socket on the event loop.
+
+## Thread placement (`concurrent/thread_placement.hpp`)
+
+```cpp
+snicholls::placed_thread feed({"quote-feed", {3}, snicholls::thread_priority::high}, [&] { run_feed(); });
+const auto report = feed.report();          // what the operating system did with each part
+```
+
+A thread's name, the cores it may run on and its priority, for the calling thread (`this_thread::place`) or a new
+one (`placed_thread`, which joins when destroyed and is moveable). Every call says what happened, because pinning
+does not mean the same everywhere:
+
+| | Name | Cores | Priority |
+|---|---|---|---|
+| Linux | 15 characters | exact | nice; `realtime` is SCHED_FIFO and needs a privilege |
+| macOS | 63 characters | a hint on Intel, not offered on Apple silicon | quality-of-service classes |
+| Windows | no limit | an affinity mask | thread priority |
+
+The outcome is `applied`, `hint`, `unsupported` or `refused`; its text is core's `enum_name(outcome)`. C++20, on
+snicholls-core; not in the single header. The transports' receivers take a `thread_placement` in their options.
+
 ## moveable_signal
 
 Thread-safe signal/slot for any object. Everything — connect, disconnect, emit, slot execution — may happen from any thread, and the classic failure modes are designed out:
@@ -1699,7 +2028,7 @@ The library exports the interface target `snicholls::ts_moveables`, which carrie
 include(FetchContent)
 FetchContent_Declare(ts_moveables
     GIT_REPOSITORY https://github.com/saxonnicholls/ts-moveables.git
-    GIT_TAG v1.16.0)
+    GIT_TAG v1.17.0)
 FetchContent_MakeAvailable(ts_moveables)
 
 target_link_libraries(my_app PRIVATE snicholls::ts_moveables)

@@ -205,14 +205,17 @@ public:
     // address in turn against the one deadline - so a host with a dead AAAA and
     // a live A still connects, and the timeout covers the whole attempt rather
     // than being granted afresh per address.
+    // `family` forces one protocol: AF_INET for IPv4 only, AF_INET6 for IPv6
+    // only. Some networks resolve a name to an IPv6 address they cannot route,
+    // and the only fix is not to ask for it.
     static tcp_stream connect(const std::string& host, std::uint16_t port,
                               std::chrono::milliseconds timeout,
-                              std::string* err = nullptr)
+                              std::string* err = nullptr, int family = AF_UNSPEC)
     {
         const detail::deadline dl(timeout);
 
         addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
+        hints.ai_family = family;
         hints.ai_socktype = SOCK_STREAM;
         addrinfo* res = nullptr;
         const std::string service = std::to_string(port);

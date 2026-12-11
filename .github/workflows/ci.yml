@@ -165,6 +165,16 @@ jobs:
       - name: Portfolio table demo
         run: make demo-portfolio-table CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
+      # The message transports (their tests run in the main suite): a quote feed over UDP, TCP, WebSocket and in
+      # memory through one interface; checks every quote arrives, heartbeats find a silent subscriber, a tick packs
+      # into one datagram, and a queue hands a slow listener the newest quote of each instrument
+      - name: Message transport demo
+        run: make demo-transports CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
+
+      # A React clock in a browser, fed over WebSocket: checks the page is served and the feed ticks with fresh quotes
+      - name: Browser clock demo
+        run: make demo-browser-clock CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
+
       # One Lempel-Ziv tree built by many threads through nonblocking(): checks the tree, and that threads met on
       # fewer than one in a hundred of the branches they added
       - name: Lempel-Ziv tree demo
