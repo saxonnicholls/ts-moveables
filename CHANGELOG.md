@@ -9,6 +9,16 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.17.3] — 2026-12-12
+
+### Fixed
+
+- **`latest_board::publish` could leave a key's last value undelivered.** It set the key's changed bit only when
+  it read the bit as clear. A writer that read it as set, an instant before `drain()` cleared it, set nothing, and
+  on ARM64 that drain could still read the slot's older value: the newest one then waited for a later publish to
+  the same key, or for ever. The bit is now always written. `read()` was never affected. Found by the board's
+  own test on Linux ARM64, on the run for the 1.17.2 tag, which was therefore never released.
+
 ## [1.17.2] — 2026-12-12
 
 ### Fixed

@@ -73,8 +73,11 @@ public:
         slots_[key].write(value);
         std::atomic<std::uint64_t>& word = changed_[key >> 6];
         const std::uint64_t bit = std::uint64_t(1) << (key & 63);
-        if ((word.load(std::memory_order_relaxed) & bit) == 0)       // usually set already: then nothing is written
-            word.fetch_or(bit, std::memory_order_release);
+        // Always written, never "only if it is not set already": a writer that read the bit as set, an instant
+        // before drain() cleared it, would leave a value no drain ever delivers, because nothing orders the
+        // slot's write before the drainer's read of it (seen on ARM64). The bit's own write does: the drainer
+        // that takes this bit reads the slot after this write, and one that took it earlier finds it set again.
+        word.fetch_or(bit, std::memory_order_release);
         counts_->published.fetch_add(1, std::memory_order_relaxed);
     }
 
