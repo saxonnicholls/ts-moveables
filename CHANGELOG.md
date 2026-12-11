@@ -9,6 +9,8 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.16.0] — 2026-12-11
+
 ### Added
 
 - **`concurrent_table<Row, Key, Params>`** (`concurrent/concurrent_table.hpp`, C++20 with snicholls-core; not in the
