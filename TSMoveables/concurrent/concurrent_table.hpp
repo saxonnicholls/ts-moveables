@@ -267,6 +267,18 @@ public:
         return true;
     }
 
+    // The same, but only if the value is free at this moment: nothing is left, and nothing is done, if it is held.
+    // For a writer that has somewhere cheaper to leave its change. True if it was applied.
+    template <typename Change, typename Finish, typename Published>
+    bool try_update(Change&& change, Finish&& finish, Published&& published)
+    {
+        std::uintptr_t g = free_;
+        if (!gate_.compare_exchange_strong(g, held_, std::memory_order_acq_rel, std::memory_order_acquire))
+            return false;
+        run(change, finish, published);
+        return true;
+    }
+
     // The same, but only if the value is free and still at that version: for a writer that must not overwrite a
     // change newer than what it read. False, and nothing is done, otherwise.
     template <typename Change, typename Finish, typename Published>
@@ -300,7 +312,10 @@ private:
             first = false;
 
             // What has been left, oldest first
-            const std::uintptr_t taken = gate_.exchange(held_, std::memory_order_acq_rel);
+            // (Usually nothing: then the gate is only read. A change left after this is seen when the gate is let go.)
+            const std::uintptr_t taken = gate_.load(std::memory_order_acquire) == held_
+                                             ? held_
+                                             : gate_.exchange(held_, std::memory_order_acq_rel);
             node* newest = taken > held_ ? reinterpret_cast<node*>(taken) : nullptr;
             node* oldest = nullptr;
             while (newest != nullptr) {
@@ -497,6 +512,20 @@ public:
         return handle{slot};
     }
 
+    // Takes the next place and leaves it empty: no row, no key, never found and never visited. For a table that
+    // must give its rows the same handles as another (a copy of a table that has an empty place of its own, left
+    // when two threads put the same new key in at once). nullopt if the table is full.
+    std::optional<handle> reserve()
+    {
+        const std::size_t slot = next_.fetch_add(1, std::memory_order_acq_rel);
+        if (slot >= chunk_count_ * chunk_rows) {
+            next_.fetch_sub(1, std::memory_order_acq_rel);
+            return std::nullopt;
+        }
+        at(slot, true);
+        return handle{slot};
+    }
+
     // A row update. change(row) is applied to the row, the rest of the row is derived, and listeners are told:
     // by this thread, or, if another thread holds the row at this moment, by that thread, and this one does not
     // wait. False if there is no such row.
@@ -516,6 +545,48 @@ public:
     {
         const auto h = find(key);
         return h && update(*h, std::forward<Change>(change_row));
+    }
+
+    // A change with a name. An event is any type, and what it does to a row is a function beside the row's type,
+    // found by the types of its arguments:
+    //
+    //      struct price_tick { double price; };
+    //      void on_event(position& p, const price_tick& t) { p.last = t.price; }
+    //
+    //      table.process_event(jpm, price_tick{251.5});        // one row; or by its key
+    //      table.process_event(end_of_day{});                  // every row
+    //
+    // It is update() with the change found by the event's type: a new kind of input is a new type and a function,
+    // and nothing here changes. An event with no on_event for the row does not compile.
+    template <typename Event>
+        requires requires(Row& row, const Event& e) { on_event(row, e); }
+    bool process_event(handle h, const Event& event)
+    {
+        return update(h, [event](Row& row) { on_event(row, event); });
+    }
+    template <typename Event>
+        requires requires(Row& row, const Event& e) { on_event(row, e); } && (!std::same_as<Key, handle>)
+    bool process_event(const Key& key, const Event& event)
+    {
+        const auto h = find(key);
+        return h && process_event(*h, event);
+    }
+    template <typename Event>
+        requires requires(Row& row, const Event& e) { on_event(row, e); }
+    void process_event(const Event& event)
+    {
+        update_each([event](const Key&, Row& row) { on_event(row, event); });
+    }
+
+    // A row update only if no thread holds the row at this moment: applied by this thread and true, or nothing
+    // is done and nothing is left, and false (also if there is no such row). For a writer that has somewhere
+    // cheaper to leave its change than the row's gate.
+    template <typename Change>
+        requires std::invocable<Change&, Row&>
+    bool try_update(handle h, Change&& change_row)
+    {
+        entry* e = find_entry(h);
+        return e != nullptr && e->cell.try_update(std::forward<Change>(change_row), finish_for(*e), published_for(*e, h));
     }
 
     // One cell, by its column at compile time
@@ -544,6 +615,13 @@ public:
     bool visit(handle h, std::size_t column, Change&& change_cell)
     {
         return update(h, [column, f = std::forward<Change>(change_cell)](Row& r) mutable { row_visit(r, column, f); });
+    }
+
+    // The key a row was put in under; nullopt for an unknown handle
+    std::optional<Key> key(handle h) const
+    {
+        const entry* e = find_entry(h);
+        return e != nullptr && e->live.load(std::memory_order_acquire) ? std::optional<Key>(e->key) : std::nullopt;
     }
 
     // A consistent copy of the row. It never waits. (An unknown handle gives an empty row.)

@@ -9,8 +9,61 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.18.0] — 2026-12-13
+
+### Added
+
+- **`concurrent/concurrent_tree.hpp`** (C++20, with snicholls-core; not in the single header):
+  `concurrent_tree<Schema, Rules>`, a tree whose shape is a list of types, with a `concurrent_table` for each
+  kind of node. Any thread updates any node and none waits.
+  - **The shape** is snicholls-core's `meta/type_tree.hpp`: `tree_chain<A, B, C>`, `tree_of<Root, node<Kind,
+    Children...>...>`, or relation by relation as `tree_schema<child_of<Child, Parent>...>`. A root is its own parent. What can be added under
+    what, `parent()` and `path()` are checked and typed at compile time.
+  - **No pointers between nodes:** a node is a `node_id<Kind>`, the number of its row; parents and children are
+    numbers.
+  - **Rules found at compile time:** `down` (a child takes from its parent), `derive`, `up` (a parent is moved by
+    its child's difference), `clear`. A change goes down and up by itself, and only as far as it changes anything.
+  - **Sums any thread adds to:** with `sums()` in the rules, a writer that finds a parent held adds its
+    differences to what is waiting there and goes; the holder puts the lot in the row at once.
+  - **`options::deferred` and `settle()`:** a change stops at its parent's waiting sums, and `settle()` brings
+    every level up to date when the totals are wanted. 17.7 million ticks a second on one thread and 35.6 million
+    on eight, against 6 to 7 million carried to the root with every change.
+  - **Events by type:** `process_event(id, event)` and `process_event(event)`, the change found from the event's
+    type in the rules (`on(Kind&, const Event&)`). The same on `concurrent_table`, with `on_event(Row&, const
+    Event&)` beside the row's type.
+  - **Traces:** `trace(id)` (the rows from a node to the root), `trace_ids(id)` (the nodes themselves, typed),
+    `trace_t`, `path_tuple_t`, `trace_tuple_t`.
+  - **Walks** with an `overloaded` visitor (`walk`, `walk_children_first`, `for_each_node`, `for_each_leaf`,
+    `for_each_ancestor`, `for_each_child`), counts, `update_each`, `update_subtree`, `update_all`; the shape as
+    core `type_list`s and constants (`kinds`, `children_t`, `leaf_kinds`, `path_t`, `depth`, `height`, ...).
+  - **As a table:** `path`, `flat`, `for_each_path`, and each level as its `concurrent_table`.
+  - **`clone()`**: a tree of its own with the same ids, taken while writers run, whole in itself.
+- **`concurrent/tree_query.hpp`** (C++20; not in the single header): what a tree's rules do not keep. `ancestor`
+  and `is_under` (typed hops, checked at compile time), `for_each_descendant<Kind>` (only the kinds between the
+  two are walked), `select`, `fold`, and `map_reduce` on any executor, which returns an `eventual`. Any callable
+  is the visitor, a chain of core's pipeline stages included.
+- **`concurrent/tree_stream.hpp`** (C++20; not in the single header): a tree as records, through any value codec
+  of snicholls-core's contract. `write_tree` (the whole tree), `publish_tree` (every change as it is published),
+  `read_record`, `save_tree` and `load_tree` (a stream), `mirror_of<Tree>` (the tree that follows). One sort of
+  record, by key, so a stream is joined late and a lost record is made good by the next.
+- **`concurrent/tree_view.hpp`** (C++20; not in the single header): `tree_view`, what a window shows of a tree
+  (open, shut, hidden, the lines to draw, a window on them, the row of a line to an `overloaded` set), and
+  `table_view` (filter, order, window) for a `concurrent_table`. Beside the tree, at no cost to it; for any front
+  end, and includes none.
+- **`finance/instrument_tree.hpp`** (C++20; not in the single header): `instruments::portfolio_tree`, the
+  `concurrent_tree` of snicholls-core's instrument kinds and rules (`finance/instruments.hpp`): a portfolio, its
+  security currencies and 34 kinds of position.
+- `concurrent_table::reserve()`: takes a place and leaves it empty, for a copy that must keep another table's
+  handles. `concurrent_table::try_update()`: a row update only if no thread holds the row. `concurrent_table::key()`:
+  the key of a handle.
+- `make demo-portfolio-tree` (a fund of 751 nodes in four currencies), `make demo-telemetry-tree` (a launch
+  vehicle's avionics, six levels deep), `make demo-disaster-response` (a mass-casualty response twelve levels
+  deep, twelve kinds of device), `make bench-tree`.
+
 ### Changed
 
+- snicholls-core is pinned at v0.31.0 (was v0.30.0), for `meta/type_tree.hpp` and `finance/instruments.hpp`.
+- `concurrent_table`: a row update that finds nothing left on its gate reads the gate and does not write it.
 - **The Xcode project is generated from `CMakeLists.txt`** by `make xcode`, into `build-xcode/`, with every CMake
   target and the headers in their folders. The project that was kept in the repository listed the headers where
   they were before they were sorted into folders, had no path to snicholls-core, and asked for a signing

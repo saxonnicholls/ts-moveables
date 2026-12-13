@@ -7,7 +7,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ts_moveables
-    VERSION 1.17.3
+    VERSION 1.18.0
     DESCRIPTION "Thread Safe Moveable Objects - moveable wrappers for the immovable C++ synchronisation primitives"
     HOMEPAGE_URL "https://github.com/saxonnicholls/ts-moveables"
     LANGUAGES CXX)
@@ -37,7 +37,7 @@ target_link_libraries(ts_moveables INTERFACE Threads::Threads)
 if(NOT TARGET snicholls::core)
     add_subdirectory(third_party/core EXCLUDE_FROM_ALL)
 endif()
-snicholls_core_require(0.30.0)
+snicholls_core_require(0.31.0)
 # In the build tree: the include directory of whichever copy of core won. Installed: ts-moveables ships the one core
 # header it uses (constexpr_for.hpp, standard library only) in its own tree, include/ts_moveables/core, so an
 # installed ts-moveables needs no installed core, and an installed core elsewhere is never overwritten. The header's
@@ -96,6 +96,11 @@ if(TS_MOVEABLES_BUILD_TESTS)
         tests/tests_hazard_structures.cpp
         tests/tests_atomic_smart_ptr.cpp
         tests/tests_concurrent_table.cpp
+        tests/tests_concurrent_tree.cpp
+        tests/tests_instrument_tree.cpp
+        tests/tests_tree_query.cpp
+        tests/tests_tree_stream.cpp
+        tests/tests_tree_view.cpp
         tests/tests_eventual.cpp
         tests/concepts/transport_delegate_test.cpp
         tests/concepts/hazard_reclamation_test.cpp

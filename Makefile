@@ -11,6 +11,9 @@
 #   make demo-eventual  blocking functions called without blocking: composition, a report, errors, a pool of one
 #   make demo-try-catch-finally  catch and finally for calls that have not happened yet: every kind of failure
 #   make demo-portfolio-table    a multi-currency portfolio as tables that never block; ticks a second, latency
+#   make demo-portfolio-tree     a fund of every kind of instrument as a typed tree that never blocks
+#   make demo-telemetry-tree     the same tree six levels deep: a launch vehicle's avionics, readings up, commands down
+#   make demo-disaster-response  a mass-casualty response as a tree twelve levels deep: the picture up, orders down
 #   make demo-transports         a quote feed over UDP, TCP, WebSocket and in memory, through one interface
 #   make bench-transport         the carriers against each other and against sockets by hand
 #   make demo-lz-tree   one Lempel-Ziv tree built by many threads, from a function that knows nothing of threads
@@ -511,6 +514,41 @@ build/portfolio_table_demo: demos/portfolio_table_demo.cpp $(HEADERS) | build
 demo-portfolio-table: build/portfolio_table_demo
 	./build/portfolio_table_demo
 
+# concurrent_tree (concurrent/concurrent_tree.hpp): a tree whose shape is a list of types, on concurrent_table, and
+# finance/instrument_tree.hpp, a portfolio of every kind of instrument on it. Their tests are in the main suite. The
+# demo is a fund in four currencies and verifies every node; the benchmark sets it against one mutex.
+build/portfolio_tree_demo: demos/portfolio_tree_demo.cpp $(HEADERS) | build
+	$(CXX) $(CORE_INC) -ITSMoveables -std=c++20 -Wall -Wextra -pedantic -O2 $(EXTRA_FLAGS) -pthread \
+	    demos/portfolio_tree_demo.cpp -o $@ $(LDLIBS)
+
+demo-portfolio-tree: build/portfolio_tree_demo
+	./build/portfolio_tree_demo
+
+# The same tree for something that is not finance: a launch vehicle's avionics six levels deep, three kinds of
+# device under one bus, readings going up and a command going down while a reader walks it. Verifies itself.
+build/telemetry_tree_demo: demos/telemetry_tree_demo.cpp $(HEADERS) | build
+	$(CXX) $(CORE_INC) -ITSMoveables -std=c++20 -Wall -Wextra -pedantic -O2 $(EXTRA_FLAGS) -pthread \
+	    demos/telemetry_tree_demo.cpp -o $@ $(LDLIBS)
+
+demo-telemetry-tree: build/telemetry_tree_demo
+	./build/telemetry_tree_demo
+
+# The tree at its deepest: a mass-casualty response twelve levels down, twelve kinds of device under one bay, the
+# picture read at every level of command while six threads report, orders going down, an interlock no order lifts,
+# queries, a scenario on a clone. Verifies every level against the one below it.
+build/disaster_response_demo: demos/disaster_response_demo.cpp $(HEADERS) | build
+	$(CXX) $(CORE_INC) -ITSMoveables -std=c++20 -Wall -Wextra -pedantic -O2 $(EXTRA_FLAGS) -pthread \
+	    demos/disaster_response_demo.cpp -o $@ $(LDLIBS)
+
+demo-disaster-response: build/disaster_response_demo
+	./build/disaster_response_demo
+
+build/tree_bench: benchmarks/tree_bench.cpp $(HEADERS) | build
+	$(CXX) $(CORE_INC) -ITSMoveables -std=c++20 -O3 -DNDEBUG -pthread benchmarks/tree_bench.cpp -o $@ $(LDLIBS)
+
+bench-tree: build/tree_bench
+	./build/tree_bench
+
 # One Lempel-Ziv tree built by many threads at once: the function that parses a fragment is an ordinary loop, and
 # nonblocking() runs it on every fragment. Verifies the tree, and counts how often two threads met at one node.
 build/lz_tree_demo: demos/lz_tree_demo.cpp $(HEADERS) | build
@@ -743,5 +781,5 @@ clean:
 	rm -rf build
 
 .PHONY: demo-try-catch-finally demo-portfolio-table bench-table demo-browser-clock demo-transports bench-transport bench-transport-scaling
-.PHONY: xcode
+.PHONY: xcode demo-portfolio-tree demo-telemetry-tree demo-disaster-response bench-tree
 .PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard bench-hazard-docker demo-eventual demo-lz-tree bench-eventual test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean

@@ -10,6 +10,7 @@ We often need to move, so called "immovable" objects in C++ such as atomics, mut
 - **[`circular_buffer`](#circular_buffer)** — a wait-free SPSC ring with two honest cache-line-separated atomics; ~2 ns/op batched
 - **[`disruptor`](#disruptor)** — the LMAX pattern: pre-allocated events, consumer dependency graphs, batch consumption, single **and** multi-producer; ~1 ns/event batched
 - **[`concurrent_table`](#a-table-that-never-blocks-concurrentconcurrent_tablehpp)** — a table any thread updates, reads and listens to, and nobody waits for: row updates, column updates, change by change to listeners, tables that listen to tables; a row is a struct, a tuple, an array, a vector or another library's object
+- **[`concurrent_tree`](#a-tree-that-never-blocks-concurrentconcurrent_treehpp)** — a tree whose shape is a list of types, a `concurrent_table` for each kind of node: children follow their parents, parents sum their children, any thread updates any node and nobody waits; walks with an `overloaded` visitor, the tree read as a table, clones for scenarios; and a portfolio of every kind of instrument on it (`finance/instrument_tree.hpp`)
 - **[`eventual` and `nonblocking`](#eventual-and-nonblocking-concurrenteventualhpp)** — write blocking functions and call them without blocking: one wrapper per function, results passed to the next call before they exist, no thread waiting on an argument, on any pool, `std::thread` or `std::async`
 - **[hazard pointers](#hazard-pointers-concurrenthazard_pointerhpp)** — safe memory reclamation for lock-free structures: the C++26 `<hazard_pointer>` interface member for member, plus domains that are moveable values, handles that cross threads, a reader path that is a plain store where the operating system allows it, and a choice of where reclamation runs. On them, an unbounded lock-free stack and queue, an ordered list, a hash map that grows without moving anything, an ordered map (a skip list), and atomic `unique_ptr` and `shared_ptr` whose readers take no lock and no reference
 - **[`intern_pool`](#intern_pool)** — content-addressed interning: identical values collapse to one shared, immutable instance (equal data ⇒ one pointer), self-cleaning via weak references, collision-safe by exact compare
@@ -65,6 +66,7 @@ No special member functions to write; the rule of zero is back. **Now reach for:
 |---|---|
 | make a class holding a mutex / atomic / cv / … **moveable** | the [moveable primitive](#the-types) — `moveable_mutex`, `moveable_atomic`, `moveable_semaphore`, `moveable_latch`, … |
 | keep a **table that many threads update** and others watch, with no lock | [`concurrent_table<Row, Key, Params>`](#a-table-that-never-blocks-concurrentconcurrent_tablehpp) |
+| keep a **tree of typed nodes** (a portfolio: currency, share, option) current at every level while many threads update it | [`concurrent_tree<Schema, Rules>`](#a-tree-that-never-blocks-concurrentconcurrent_treehpp) |
 | call **blocking functions without blocking**, and pass results on before they exist | [`nonblocking(executor, f)` and `eventual<T>`](#eventual-and-nonblocking-concurrenteventualhpp) |
 | touch a value **only under its lock** | [`synchronized<T>`](#synchronizedt) (+ heterogeneous `variant` / `tuple` / `any` / type-map / bag) |
 | **publish a latest value** to many readers — a quote, a portfolio, a limit | [`seqlock<T>`](#seqlock) — readers write nothing shared, the writer never waits |
@@ -154,6 +156,11 @@ Moved-from objects are always left valid and usable.
 | `concurrent/hazard_pointer.hpp` | `hazard_pointer`, `hazard_pointer_obj_base`, `make_hazard_pointer` (the C++26 interface) + `hazard_domain`, `static_hazard_domain`, `basic_hazard_pointer`, `hazard_guard`, `hazard_reclaimer` | C++26 `<hazard_pointer>` / `folly::hazptr` | — | the domain takes its engine with it; a handle transfers its slot |
 | `concurrent/eventual.hpp` | `eventual<T>` (with `on_error`, `finally`), `nonblocking(executor, f)`, `attempt(executor, f)`, `nonblocking_overloaded`, `eventual_scope` (cancel, deadlines), `eventual_stop_token`, `eventual_source<T>`, `thread_executor`, `async_executor`, `inline_executor` | `std::future` + `std::async` / `folly::Future` / HPX `dataflow` | shares the value (a handle) | the handle |
 | `concurrent/concurrent_table.hpp` | `concurrent_table<Row, Key, Params>`, `table_change`, `table_handle`, `table_connection`, `link` (C++20, with core); the row contract in `concepts/table_row.hpp` and `interfaces/table_row.hpp` | a mutex and a map | not copyable | not moveable in this version |
+| `concurrent/concurrent_tree.hpp` | `concurrent_tree<Schema, Rules>`, `tree_schema`, `child_of`, `tree_of`, `node`, `tree_chain`, `node_id<Kind>` (C++20, with core) | a tree of pointers under one mutex | not copyable; `clone()` | moveable |
+| `concurrent/tree_query.hpp` | `ancestor`, `is_under`, `for_each_descendant`, `select`, `fold`, `map_reduce`, `tree_row<Kind>` (C++20, with core) | — | — | — |
+| `concurrent/tree_stream.hpp` | `write_tree`, `publish_tree`, `read_record`, `save_tree`, `load_tree`, `mirror_of<Tree>` (C++20, with core) | — | — | — |
+| `concurrent/tree_view.hpp` | `tree_view<Tree>`, `tree_line`, `table_view<Table>` (C++20, with core) | — | copyable | moveable |
+| `finance/instrument_tree.hpp` | `instruments::portfolio_tree`, `portfolio`, `currency`, `equity`, `bond`, `crypto`, `option<U>`, `future<U>`, `perpetual<U>`, `swap_on<U>`, …, `instrument_rules` (C++20, with core) | — | as the tree | as the tree |
 | `concurrent/treiber_stack.hpp` | `treiber_stack<T>` (unbounded, lock-free LIFO) | `boost::lockfree::stack` | — | quiescent, contents transfer |
 | `concurrent/michael_scott_queue.hpp` | `michael_scott_queue<T>` (unbounded, lock-free FIFO) | `boost::lockfree::queue` / `folly::UMPMCQueue` | — | quiescent, contents transfer |
 | `concurrent/harris_michael_list.hpp` | `harris_michael_list<T, Compare>` (lock-free ordered set) | `cds::container::MichaelList` | — | quiescent, contents transfer |
@@ -777,6 +784,294 @@ What these say, the unflattering parts included:
 - A fetched table merged while a price arrives: the row that changed keeps what it has.
 - A table of sums that listens to a table of positions agrees with it after 80,000 updates and a currency change.
 - The row contract: each kind of row passes the one conformance kit, as itself and behind the interface, and a row that truncates, changes when refusing, writes a neighbour, repeats a name or answers past the end is caught.
+
+## A tree that never blocks (`concurrent/concurrent_tree.hpp`)
+
+A portfolio is not a table but a tree: a portfolio, its security currencies, the shares in each, the options on each
+share. `concurrent_tree` is that tree with its shape written as types, so the compiler knows what hangs from what,
+and with a `concurrent_table` for each kind of node, so any thread updates any node and none waits.
+
+```cpp
+struct book     { double value = 0;                    bool operator==(const book&) const = default; };
+struct currency { double fx = 1, local = 0, value = 0; bool operator==(const currency&) const = default; };
+struct stock    { double quantity = 0, last = 0, fx = 1, local = 0, value = 0;
+                  bool operator==(const stock&) const = default; };
+
+struct rules {
+    void down(const currency& c, stock& s) const { s.fx = c.fx; }       // what a child takes from its parent
+    void derive(stock& s) const { s.local = s.quantity * s.last; s.value = s.local * s.fx; }
+    void up(currency& c, const stock& was, const stock& is) const       // what a parent sums
+    { c.local += is.local - was.local; c.value += is.value - was.value; }
+    void up(book& b, const currency& was, const currency& is) const { b.value += is.value - was.value; }
+};
+
+concurrent_tree<tree_chain<book, currency, stock>, rules> tree;         // book -> currency -> stock
+
+auto fund = *tree.add<book>(1, {});
+auto aud  = *tree.add<currency>(fund, 36, {.fx = 0.65});
+auto bhp  = *tree.add<stock>(aud, 1001, {.quantity = 500});
+tree.update(bhp, [](stock& s) { s.last = 45.10; });     // a row update: any thread, never waits
+tree.update(aud, [](currency& c) { c.fx = 0.66; });     // a column update: every stock under AUD follows
+book now = tree.read(fund);                             // already has both
+```
+
+**The shape** is the one thing you declare, three ways that mean the same:
+
+```cpp
+tree_chain<book, currency, stock, option>                              // a single line of descent
+tree_of<book, index, node<currency, node<stock, option, warrant>>>     // as it is drawn: node<Kind, Children...>
+tree_schema<child_of<book, book>, child_of<currency, book>, ...>       // relation by relation
+```
+
+A root is its own parent, so every node has one. From the list the compiler knows that a stock can only be added
+under a currency, that `parent(stock)` is a currency and that `path(option)` is (book, currency, stock, option).
+
+**No pointers between nodes.** Each kind is a table. A node is a `node_id<Kind>`, the 32-bit number of its row; its
+parent is a number beside the row, and a parent's children are a chain of numbers.
+
+**The rules** are members found at compile time; a kind or a relation without one costs nothing.
+
+| rule | what it does | when |
+|---|---|---|
+| `down(const Parent&, Child&)` | copies into a child what it takes from its parent (a rate, the underlying's price) | the parent changes; the child is added |
+| `derive(Kind&)` | the rest of the row, from its inputs | after every change |
+| `up(Parent&, const Child& was, const Child& is)` | moves the parent by the difference the child's change made | the child changes |
+| `sums(const Parent&)` | names the columns `up` adds to, as a tuple of members | lets writers add to a held parent and go; needed for deferred |
+| `clear(Kind&)` | forgets what `up` summed into a row; not needed where `sums` is given | `clone()` |
+
+A relation's `up` decides how far a number travels. Profit in the security's currency is summed into the currency
+node and stops there; profit in the portfolio's currency is carried on to the root. Nothing is walked that need
+not be: a tick on one stock costs its own chain to the root, not its siblings, and a parent whose change is nothing
+a child takes touches no child.
+
+**Events.** A change can have a name. An event is any type, and what it does to a kind is a rule:
+
+```cpp
+struct price_tick { double price; };
+void on(equity& e, const price_tick& t) const { e.price = t.price; }      // in the rules
+
+tree.process_event(bhp, price_tick{45.6});     // one node
+tree.process_event(end_of_day{});              // every node of every kind that has a rule for it
+```
+
+`process_event` is `update` with the change found by the event's type, so it costs what `update` costs. A new kind
+of input is a new type and a rule, and the interface does not change; an event with no rule for that node does not
+compile. Events are values, so one can be sent through a codec and applied where it arrives. `concurrent_table`
+has the same, with the change as a function beside the row's type: `void on_event(position&, const price_tick&)`.
+
+**Walking it.** A visitor is called with each node it can take and skips the rest, so an `overloaded` set handles
+each kind its own way:
+
+```cpp
+tree.walk(overloaded{[&](const stock& s) { ... }, [&](node_id<currency> id, const currency& c) { ... }});
+tree.walk(aud, f);                   // a subtree, parents first      tree.walk_children_first(f);   // leaves first
+tree.for_each_node(f);               // kind by kind: the fastest     tree.for_each_leaf(f);
+tree.for_each_ancestor(bhp, f);      // the nearest first             tree.for_each_child<stock>(aud, f);
+tree.update_each<stock>(change);     // every node of a kind          tree.update_subtree(aud, overloaded{...});
+tree.size(); tree.count_children(aud); tree.count_descendants(fund); tree.count_leaves(); tree.is_leaf(bhp);
+```
+
+and the shape itself is types and constants: `tree::kinds`, `children_t<Kind>`, `leaf_kinds`, `root_kinds`,
+`path_t<Kind>` (core `type_list`s), `depth<Kind>`, `height`, `is_leaf_kind<Kind>`, `descends_from<Kind, Ancestor>`,
+`for_each_kind(f)`.
+
+**As a table.** `tree.path(id)` is the row with its ancestors as a tuple, root first; `tree.trace(id)` the same
+from the node to the root; `tree.trace_ids(id)` the nodes themselves as a tuple of typed `node_id`s, which are the
+tree's references (each can be read and updated); `path_t`, `trace_t`, `path_tuple_t` and `trace_tuple_t` are
+their types. Then `tree.flat(id)` the same as one flat row
+of every cell, `tree.for_each_path<option>(f)` a row for each option with everything it hangs from, and
+`tree.table<stock>()` the level itself, a `concurrent_table`.
+
+**A scenario.** `tree.clone()` is a tree of its own with the same nodes under the same ids. The original is only
+read, so nobody waits for a clone. With `sums` (or a `clear` rule) the copy sums itself again from its own children, so it is
+whole in itself even where a change was on its way up the original at that moment.
+
+```cpp
+auto what_if = tree.clone();
+what_if.update(aud, [](currency& c) { c.fx = 0.60; });
+double loss = what_if.read(fund).value - tree.read(fund).value;
+```
+
+### Asking it questions (`concurrent/tree_query.hpp`)
+
+A sum the rules keep is already in the row of every node above it, so an aggregate at any level (a portfolio's
+profit in the portfolio's currency, an account's unsettled quantity) is one read: about 3 nanoseconds. This header
+is for the questions nobody wrote a rule for.
+
+```cpp
+node_id<portfolio> owner = ancestor<portfolio>(tree, fill_id);          // a typed hop: no row is read
+bool mine = is_under(tree, fill_id, portfolio_id);
+
+for_each_descendant<fill>(tree, security_id, [&](node_id<fill> id, const fill& f) { ... });
+auto unsettled = select<fill>(tree, portfolio_id, [](const fill& f) { return !f.settled; });   // a vector of rows
+double notional = fold<fill>(tree, portfolio_id, 0.0, [](double s, const fill& f) { return s + f.notional; });
+
+auto total = map_reduce<fill>(pool, tree, 0.0, [](const fill& f) { return f.notional; }, std::plus<>{});
+use(total.get());                                                       // an eventual: nobody waits until here
+```
+
+- **Only what can hold the answer is walked.** Which kinds lie between a security and a fill is known when the
+  program is compiled, so no other branch is looked at. `ancestor<Portfolio>(tree, fill)` compiles only if a fill
+  does hang from a portfolio.
+- **Any callable is the visitor**, so a chain of core's pipeline stages is one (`filter(...) | transform(...) |
+  sink`), and `select` returns a vector that `std::views` and core's functional take from there.
+- **`map_reduce` returns an `eventual`**, so answers compose before they exist: `ratio_(part, whole)` takes two of
+  them and blocks nobody. The executor is any pool, by concept, or a `task_pool&` chosen at run time.
+- **Alongside writers:** rows are read without waiting; each row is exact, the answer is not one instant.
+
+Measured on an 8-core x86-64 Mac over 3,456 nodes nine levels down: the nodes of one kind under one ancestor,
+filtered, take 14 microseconds through the tree and 215 by scanning them all. **Parallel is not free:** a sum over
+those nodes takes 11 microseconds on one thread and 85 on a pool. `map_reduce` pays for tens of thousands of rows
+or a map that costs something.
+
+### Kept, sent and followed (`concurrent/tree_stream.hpp`)
+
+A tree as records: one record is one node as it stands (its kind, its key, its parent's key, its row), the same
+for a node that is new and one that has changed. So a record can be read twice, a stream can be joined late, and a
+record that was lost is made good by the next one for that node.
+
+```cpp
+raw_value_codec codec;                                            // or JSON, binary, base64 over either
+write_tree(tree, codec, [&](std::string_view r) { out.broadcast(r); });        // the whole tree, parents first
+auto feed = publish_tree(tree, codec, [&](std::string_view r) { out.broadcast(r); });   // and every change
+
+mirror_of<portfolio_tree> copy;                                   // the other end: the same shape, no rules
+auto in = net::tcp_subscribe("10.0.0.5:31338", [&](std::string_view r, const peer_address&) {
+    read_record(copy, codec, r);
+});
+
+save_tree(tree, codec, file);    load_tree(copy, codec, file);    // std::ostream, std::istream
+```
+
+**The codec is the hook.** Rows and keys go through any value codec of snicholls-core's contract (`encode(value,
+std::string&)`, `decode<T>(bytes)`), which is the shape the family's JSON, binary and base-N codecs already have:
+a JSON codec gives rows a person or a browser can read, base64 rows that go through text, and core's
+`raw_value_codec` the row's bytes as they are (the fastest; machines of one kind). The sink is any function of a
+`std::string_view`, so the same records go to a TCP or UDP sender, a WebSocket, a file or a string.
+
+Nodes are known by their keys, not their ids, and the two ends are compiled with the same schema. The tree that
+reads has no rules: a record carries the whole row, sums included.
+
+### On a screen (`concurrent/tree_view.hpp`)
+
+What is open and what is hidden belongs to a window, not to the tree: two windows on one tree open different
+nodes. `tree_view` is that state, beside the tree, and the lines it leaves to draw. The tree knows nothing of its
+views and does nothing for them.
+
+```cpp
+tree_view view(tree);                              // one for each window
+view.open(fund);  view.open_to(2);  view.open_all();  view.toggle(line);     // a click on a line
+view.hide<option<equity>>();  view.hide(aud);      // a kind, or one node, with what is under it
+
+for (const tree_line& line : view.refresh())       // once a frame: kind, depth, open, has_children
+    view.visit(line, overloaded{                   // the row as it stands now, each kind its own way
+        [&](const currency& c) { ... },
+        [&](node_id<equity> id, const equity& e, std::uint64_t version) { ... },   // version: highlight a change
+    });
+view.lines(first, count);                          // the part in a window: a clipper, a scrolled list
+```
+
+It is for any front end and includes none. An immediate-mode one (Dear ImGui, FTXUI) calls `refresh()` each frame
+and draws the lines; with a deferred tree it calls `tree.settle()` first. A browser on a WebSocket is sent the
+records of `tree_stream.hpp` through a JSON codec. `table_view` does the same for a `concurrent_table`: `filter`,
+`order`, `refresh()`, `rows(first, count)`.
+
+### Every kind of instrument (`finance/instrument_tree.hpp`)
+
+`instruments::portfolio_tree` is the tree of snicholls-core's instrument kinds (`finance/instruments.hpp`, where
+the rows and the valuation rules are): a portfolio, its security currencies, and under each
+
+| holding | what is written on it |
+|---|---|
+| `cash`, `fund` | |
+| `equity` | `option`, `future`, `warrant`, `cfd` |
+| `market_index` | `option`, `future` and `option` on the future |
+| `bond` | `option`, `future` and `option` on the future |
+| `reference_rate` | `future` and its `option`, `swap_on` and its `option` (a swaption) |
+| `credit` | `swap_on` (a default swap) |
+| `fx_pair` | `forward_on`, `option`, `swap_on` |
+| `commodity` | `option`, `future` and `option` on the future |
+| `crypto` | `perpetual`, `future`, `option` |
+
+A derivative is a kind made from its underlying's kind (`option<equity>`, `option<future<commodity>>`), so each can
+only be added under what it is written on. Every position has the same columns (quantity, cost, price, multiplier,
+accrued; value and profit in its own currency and in the portfolio's); a derivative also has its underlying's
+price, strike, expiry and call or put. Futures, forwards, swaps, perpetuals and CFDs are valued at their profit.
+Prices are set, not modelled: the models are snicholls-core's `finance/`. Codes (ISIN, ticker) are not in these
+rows; a node's key is the instrument's number.
+
+`make demo-portfolio-tree` builds a fund of 751 nodes in four currencies, prints it, moves a price and a rate,
+reads it as a table, measures it, and checks every node against a plain recalculation after a storm of writers.
+
+`make demo-telemetry-tree` is the same tree for something that is not finance: a launch vehicle's avionics, six
+levels deep (vehicle, stage, subsystem, board, bus, device), with three kinds of device under one bus as three
+kinds of node, not a variant. One walk prints it, a reading over its limit becomes an alarm at every level above,
+an inhibit set at the vehicle reaches every pyro valve five levels down, and a clone answers a what-if. Its rows
+hold text, which the tree takes as readily as rows copied byte for byte.
+
+`make demo-disaster-response` is the tree at its deepest: a mass-casualty response under an incident command
+system, twelve levels down (region, incident, section, branch, division, task force, unit, resource, system, link,
+bay, device), with twelve kinds of device under one bay and 54 helicopters, ambulances, drones, robots, boats and
+trucks. It shows what a command system needs of such a tree:
+
+- **the picture at every level is one read** (5 nanoseconds for a branch), while six threads report about ten
+  million times a second, each report carried up twelve levels;
+- **an order given at any level reaches everything below it and nothing else:** radio silence in one division
+  switches off its 30 transmitters and leaves the command post's uplink alone;
+- **an interlock no order can lift:** a hoist is ready only when its own crew has authorised it. A withdrawal from
+  above stops it; nothing from above can start it, because there is no such event for a level and it does not
+  compile;
+- **questions nobody wrote a rule for** (who is low on fuel, which patients are critical and aboard what), a
+  **scenario on a clone** (the satellite link fails: what goes dark), and the tree **drawn as a console would**.
+
+Its rows hold fixed-size text (core's `inplace_string`), so they are published in place and a report allocates
+nothing.
+
+### What it costs, and the two ways to run it
+
+A tick on an option carried to the root (option, share, currency, portfolio), `make bench-tree`, in millions a
+second on an 8-core x86-64 Mac, writers alone:
+
+| threads | `concurrent_tree` | `concurrent_tree`, deferred | the same tree under one mutex |
+|---|---|---|---|
+| 1 | 6.0 | 17.7 | 36.4 |
+| 2 | 5.9 | 23.0 | 11.6 |
+| 4 | 5.0 | 25.7 | 4.6 |
+| 8 | 7.1 | 35.6 | 3.3 |
+
+and with one more thread reading shares continuously:
+
+| threads | `concurrent_tree` | `concurrent_tree`, deferred | the same tree under one mutex |
+|---|---|---|---|
+| 1 | 5.2 | 17.1 | 8.3 |
+| 4 | 5.0 | 25.4 | 3.3 |
+| 8 | 6.6 | 34.1 | 2.8 |
+
+The mutex column is the same portfolio written by hand: plain structs, one lock around the whole tree, the same
+arithmetic. Alone on one thread nothing beats it, because an uncontended lock costs almost nothing. It is the
+only cell in which it wins by much: a reader, or a second writer, and it falls to a quarter.
+
+**As it comes (`deferred = false`).** Every change is carried to the root at once, so a read of any node is
+current. Each level is a row publication of about 40 nanoseconds, which is what a `concurrent_table` row costs,
+so four levels are about 170. Rules that name their sums (`sums()`) keep writers from queueing where they meet: a
+thread that finds a currency or the root held adds its differences to what is waiting there, a few atomic
+additions, and goes, and the holder puts the lot into the row at once.
+
+**Deferred (`options{.deferred = true}`).** A change is put in its own row and added to what is waiting for its
+parent, and goes no further. `tree.settle()` brings every level up to date, from the deepest; any thread calls
+it, as often as it wants the parents current, alongside the writers. A node's own columns are always current; its
+sums are as of the last settle. This is the mode for a feed that is written more often than its totals are read:
+a display that redraws sixty times a second, a risk check, a snapshot. The benchmark settles sixty times a second
+while it measures.
+
+```cpp
+portfolio_tree tree({.deferred = true});
+// feed threads: tree.update(option, ...) at 17 million a second each
+// the display: tree.settle(); then read(fund), read(aud), walk(...)
+```
+
+In both modes no writer and no reader ever waits, an exchange rate over a whole currency does not stop a quote,
+and a clone is taken without anyone stopping.
 
 ## Hazard pointers (`concurrent/hazard_pointer.hpp`)
 
@@ -2037,7 +2332,7 @@ The library exports the interface target `snicholls::ts_moveables`, which carrie
 include(FetchContent)
 FetchContent_Declare(ts_moveables
     GIT_REPOSITORY https://github.com/saxonnicholls/ts-moveables.git
-    GIT_TAG v1.17.3)
+    GIT_TAG v1.18.0)
 FetchContent_MakeAvailable(ts_moveables)
 
 target_link_libraries(my_app PRIVATE snicholls::ts_moveables)
