@@ -347,8 +347,8 @@ void test_direct_handler_takes_messages_events_and_typed_values()
     assert(sum.load() == 5050);
 
     // and typed slots, on a receiver chosen at run time
+    std::atomic<int> slotted{0};                                  // before the receiver: its thread calls the slot until it closes
     typed_receiver<quote, raw_value_codec, net::udp_receiver<>> typed{net::udp_receiver<>(on_loopback())};
-    std::atomic<int> slotted{0};
     auto slot = typed.connect([&](const quote& q, const peer_address&) { slotted.fetch_add(q.instrument == 7); });
     assert(typed.open());
     typed_sender<quote, raw_value_codec, net::udp_sender<>> udp{net::udp_sender<>(to_port(typed.transport().local_port()))};

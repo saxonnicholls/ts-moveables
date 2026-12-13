@@ -9,6 +9,11 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+### Fixed
+
+- A test of the message transports declared a counter after the receiver whose thread adds to it, so the counter
+  could be destroyed first: AddressSanitizer caught it once on Linux. The library was not at fault.
+
 ## [1.18.0] — 2026-12-13
 
 ### Added
