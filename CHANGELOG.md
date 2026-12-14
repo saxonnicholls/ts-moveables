@@ -9,6 +9,13 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.19.3] — 2026-12-15
+
+### Changed
+
+- snicholls-core is pinned at v0.35.0 (was v0.33.0). Nothing here uses what is new in it; `snicholls_core_require`
+  stays at 0.33.0.
+
 ## [1.19.2] — 2026-12-14
 
 ### Fixed
