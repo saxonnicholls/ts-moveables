@@ -81,6 +81,32 @@ void test_tree_view_opens_hides_and_windows()
     view.close_all();
     assert(view.refresh().size() == 1);
 
+    // open all, then shut one: what is said of one node wins over what is said of them all
+    view.open_all();
+    const std::size_t all = view.refresh().size();
+    view.toggle(aud);
+    view.refresh();
+    assert(!view.is_open(aud) && view.lines().size() < all);
+    for (std::size_t i = 0; i != view.lines().size(); ++i)
+        if (view.lines()[i].kind == C && view.lines()[i].slot == aud.slot) {
+            assert(!view.lines()[i].open && view.lines()[i].has_children);
+            assert(i + 1 == view.lines().size() || view.lines()[i + 1].depth <= view.lines()[i].depth);
+            view.toggle(view.lines()[i]);                              // and by its line, open again
+            break;
+        }
+    assert(view.refresh().size() == all && view.is_open(aud));
+    view.close(aud);
+    assert(view.refresh().size() < all);
+    view.open_all();                                                   // forgets what was shut
+    assert(view.refresh().size() == all);
+    view.open_to(2);
+    view.close(fund);
+    assert(view.refresh().size() == 1 && !view.is_open(fund));
+    view.open_to(2);
+    assert(view.refresh().size() > 1 && view.is_open(fund));
+    view.close_all();
+    assert(view.refresh().size() == 1);
+
     // hidden: a kind, and one node, each with what is under it; what is hidden is not something to open
     view.open_all();
     view.hide<option<equity>>();

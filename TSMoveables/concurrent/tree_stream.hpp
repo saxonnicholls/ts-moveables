@@ -286,6 +286,8 @@ std::size_t load_tree(Tree& into, const Codec& codec, std::istream& in)
 //    - What JSON cannot hold is written as a string, and the schema's header says so once: an integer beyond 2^53
 //      as its decimal digits ("big_integers":"string"); a NaN or an infinity as "NaN", "Infinity", "-Infinity"
 //      ("non_finite":"string"); bytes as lower-case hexadecimal ("bytes":"hex").
+//    - A column's "type" is its C++ type's: a std::optional<T> column has T's type and "nullable":true, and its
+//      cell is null or a value of that type.
 //    - A cell whose C++ type has no run-time value (a plain struct inside a row) is null, with type "null".
 //
 //  The text is written by snicholls-core's json_writer, so it is the text nlohmann writes for the same document.
@@ -319,6 +321,44 @@ std::string_view column_semantic(const Row& row, std::size_t c)
         return table_column_semantics<Row>.size() == row_columns(row) && c < table_column_semantics<Row>.size()
                    ? table_column_semantics<Row>[c]
                    : std::string_view{};
+}
+
+// The type of a column's cells, an index into cell_types, and whether a cell may also be null. It comes from the
+// column's C++ type where the row's cells are typed: a std::optional<T> is T's type and may be null, though a
+// default-constructed row holds no value there. A row that gives its cells only as run-time values (get and set in
+// its table_row_traits) is typed by the value a default-constructed row holds.
+struct column_type {
+    std::size_t type = 0;
+    bool nullable = false;
+};
+
+template <typename T>
+column_type cell_type_of(const T& sample)
+{
+    if constexpr (table_row_detail::optional_of<T>::value) {
+        using inner = typename table_row_detail::optional_of<T>::type;
+        column_type of{};
+        if (sample)
+            of = cell_type_of(*sample);
+        else if constexpr (std::default_initializable<inner>)
+            of = cell_type_of(inner{});
+        of.nullable = true;
+        return of;
+    } else {
+        return {to_cell(sample).index(), false};
+    }
+}
+
+template <typename Row>
+column_type column_type_of(const Row& row, std::size_t c)
+{
+    if constexpr (requires { table_row_traits<Row>::get(row, c); }) {
+        return {row_get(row, c).index(), false};
+    } else {
+        column_type out{};
+        table_row_traits<Row>::visit(row, c, [&out](const auto& cell) { out = cell_type_of(cell); });
+        return out;
+    }
 }
 
 inline void write_cell(json_writer& w, const table_cell& cell, const tree_json_options& options)
@@ -461,7 +501,10 @@ std::string tree_json_schema(const tree_json_options& options = {})
             w.value(tree_detail::kind_index<Tree, typename Tree::template parent_t<Kind>>);
         w.key("columns").begin_array();
         for (std::size_t c = 0, n = row_columns(row); c != n; ++c) {
-            w.begin_object().member("name", tree_detail::column_name(row, c)).member("type", tree_detail::cell_types[row_get(row, c).index()]);
+            const tree_detail::column_type type = tree_detail::column_type_of(row, c);
+            w.begin_object().member("name", tree_detail::column_name(row, c)).member("type", tree_detail::cell_types[type.type]);
+            if (type.nullable)
+                w.member("nullable", true);
             if (const std::string_view semantic = tree_detail::column_semantic(row, c); !semantic.empty())
                 w.member("semantic", semantic);
             w.end_object();
@@ -551,7 +594,7 @@ bool read_json_record(Tree& into, std::string_view text)
             bool fits = cells.is_object();
             for (std::size_t c = 0, n = row_columns(row); fits && c != n; ++c) {
                 const std::string name = tree_detail::column_name(row, c);
-                const std::size_t type = row_get(shape, c).index();
+                const std::size_t type = tree_detail::column_type_of(shape, c).type;
                 if (type == 0 || !cells.contains(name))
                     continue;                                        // a cell with no run-time value, or not sent
                 table_cell cell;

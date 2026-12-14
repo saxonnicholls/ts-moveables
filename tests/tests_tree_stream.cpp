@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -215,9 +216,12 @@ struct j_item {
     bool live = false;
     std::string label{};
     std::vector<std::byte> blob{};
+    std::optional<std::string> note{};
+    std::optional<double> limit{};
     bool operator==(const j_item& o) const
     {
-        return big == o.big && live == o.live && label == o.label && blob == o.blob && (value == o.value || (value != value && o.value != o.value));
+        return big == o.big && live == o.live && label == o.label && blob == o.blob && note == o.note && limit == o.limit &&
+               (value == o.value || (value != value && o.value != o.value));
     }
 };
 using j_tree = concurrent_tree<tree_chain<j_desk, j_item>>;
@@ -304,18 +308,32 @@ void test_tree_as_json_for_a_browser()
     j_tree cells;
     const auto desk = *cells.add<j_desk>(1, {.count = 2});
     cells.add<j_item>(desk, 18446744073709551615ull, {.big = -9007199254740993, .value = std::numeric_limits<double>::quiet_NaN(), .live = true,
-                                                      .label = "a \"b\"\n", .blob = {std::byte{0x00}, std::byte{0xab}, std::byte{0xff}}});
-    cells.add<j_item>(desk, 7, {.big = 9007199254740992, .value = -std::numeric_limits<double>::infinity()});
+                                                      .label = "a \"b\"\n", .blob = {std::byte{0x00}, std::byte{0xab}, std::byte{0xff}}, .note = "first"});
+    cells.add<j_item>(desk, 7, {.big = 9007199254740992, .value = -std::numeric_limits<double>::infinity(), .limit = 2.5});
     std::vector<std::string> out;
     write_tree_json(cells, [&](std::string_view r) { out.emplace_back(r); });
     assert(out[2].find(R"("key":"18446744073709551615","parent":1,"ordinal":0)") != std::string::npos);
-    assert(out[2].find(R"("row":{"c0":"-9007199254740993","c1":"NaN","c2":true,"c3":"a \"b\"\n","c4":"00abff"})") != std::string::npos);
-    assert(out[3].find(R"("row":{"c0":9007199254740992,"c1":"-Infinity","c2":false,"c3":"","c4":""})") != std::string::npos);
+    assert(out[2].find(R"("row":{"c0":"-9007199254740993","c1":"NaN","c2":true,"c3":"a \"b\"\n","c4":"00abff","c5":"first","c6":null})") != std::string::npos);
+    assert(out[3].find(R"("row":{"c0":9007199254740992,"c1":"-Infinity","c2":false,"c3":"","c4":"","c5":null,"c6":2.5})") != std::string::npos);
     assert(out[0].find(R"({"name":"c4","type":"bytes"})") != std::string::npos);
+    // an optional column has its value's type and may be null: it is not typed by the empty optional of a new row
+    assert(out[0].find(R"({"name":"c5","type":"text","nullable":true})") != std::string::npos);
+    assert(out[0].find(R"({"name":"c6","type":"number","nullable":true})") != std::string::npos);
     mirror_of<j_tree> cells_copy;
     for (const std::string& r : out)
         assert(read_json_record(cells_copy, r));
     assert(same_nodes(cells, cells_copy));
+    {
+        const auto noted = *cells_copy.find<j_item>(18446744073709551615ull);
+        const auto limited = *cells_copy.find<j_item>(7);
+        assert(cells_copy.read(noted).note == "first" && !cells_copy.read(noted).limit);
+        assert(!cells_copy.read(limited).note && cells_copy.read(limited).limit == 2.5);
+        // a later record sets one to null and the other to a value; a value of another type is refused
+        assert(read_json_record(cells_copy, R"({"v":1,"op":"upsert","kind":1,"key":7,"parent":1,"ordinal":1,"version":99,"row":{"c5":"late","c6":null}})"));
+        assert(cells_copy.read(limited).note == "late" && !cells_copy.read(limited).limit);
+        assert(!read_json_record(cells_copy, R"({"v":1,"op":"upsert","kind":1,"key":7,"parent":1,"ordinal":1,"version":100,"row":{"c5":5}})"));
+        assert(cells_copy.read(limited).note == "late");
+    }
     // numbers as numbers for a reader that can hold them
     write_tree_json(cells, [&](std::string_view r) { out.emplace_back(r); }, tree_json_options{.big_integers_as_strings = false});
     assert(out[7].find(R"("key":18446744073709551615)") != std::string::npos && out[7].find(R"("c0":-9007199254740993)") != std::string::npos);

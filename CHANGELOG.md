@@ -9,6 +9,22 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.19.1] — 2026-12-14
+
+### Fixed
+
+- **A `std::optional` column was lost by every reader of a tree's JSON** (`concurrent/tree_stream.hpp`). The schema
+  typed each column by the value a default-constructed row holds, so an optional column, empty there, was typed
+  `"null"`, and `read_json_record` skips columns of that type: the upsert carried the value and the mirror's row
+  stayed empty. A column is now typed by its C++ type: an optional column has its value's type and
+  `"nullable":true` in the schema, and its cell is `null` or a value of that type. A value of another type is
+  refused, as for any column.
+- **`tree_view`: a node that `open_all()` or `open_to(depth)` opened could not be shut** (`concurrent/tree_view.hpp`).
+  `close(id)` and `toggle` changed only what `open(id)` had said, and the depth still held the node open. What is
+  said of one node now wins over what is said of them all: `close(id)` shuts it, `toggle` goes by what the line
+  shows, and `is_open(id)` answers for both. `open_all()` and `open_to(depth)` forget what was shut; `close_all()`
+  forgets everything.
+
 ## [1.19.0] — 2026-12-14
 
 ### Added

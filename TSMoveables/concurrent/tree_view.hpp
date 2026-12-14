@@ -70,27 +70,38 @@ public:
 
     // ---- open and shut ------------------------------------------------------------------------------------------
 
+    // A node is open if open(id) opened it or open_all() or open_to(depth) covers it, unless close(id) shut it since:
+    // what is said of one node wins over what is said of them all, so "open all, then shut one" shuts it.
     template <typename Kind>
-    void open(node_id<Kind> id) { set(opened_[index<Kind>], id.slot, true); }
+    void open(node_id<Kind> id) { say(index<Kind>, id.slot, true); }
     template <typename Kind>
-    void close(node_id<Kind> id) { set(opened_[index<Kind>], id.slot, false); }
+    void close(node_id<Kind> id) { say(index<Kind>, id.slot, false); }
     template <typename Kind>
-    bool is_open(node_id<Kind> id) const noexcept { return get(opened_[index<Kind>], id.slot); }
+    bool is_open(node_id<Kind> id) const noexcept { return open_at(index<Kind>, id.slot, Tree::template depth<Kind>); }
     template <typename Kind>
-    void toggle(node_id<Kind> id) { set(opened_[index<Kind>], id.slot, !is_open(id)); }
+    void toggle(node_id<Kind> id) { say(index<Kind>, id.slot, !is_open(id)); }
     // By the line that was clicked
-    void toggle(const tree_line& line) { set(opened_[line.kind], line.slot, !get(opened_[line.kind], line.slot)); }
+    void toggle(const tree_line& line) { say(line.kind, line.slot, !open_at(line.kind, line.slot, line.depth)); }
 
-    // Every node, now and as they arrive
-    void open_all() noexcept { open_above_ = Tree::height + 1; }
-    // Every node nearer the root than `depth`: open_to(1) shows the roots and their children
-    void open_to(std::size_t depth) noexcept { open_above_ = depth; }
+    // Every node, now and as they arrive; what close(id) shut is open again
+    void open_all() noexcept
+    {
+        open_above_ = Tree::height + 1;
+        forget(shut_);
+    }
+    // Every node nearer the root than `depth`: open_to(1) shows the roots and their children. What close(id) shut is
+    // forgotten; what open(id) opened deeper stays open.
+    void open_to(std::size_t depth) noexcept
+    {
+        open_above_ = depth;
+        forget(shut_);
+    }
     // Nothing open but what open(id) opens
-    void close_all()
+    void close_all() noexcept
     {
         open_above_ = 0;
-        for (auto& bits : opened_)
-            bits.clear();
+        forget(opened_);
+        forget(shut_);
     }
 
     // ---- hidden -------------------------------------------------------------------------------------------------
@@ -171,13 +182,30 @@ private:
             b[slot / 64] &= ~(std::uint64_t{1} << (slot % 64));
     }
 
+    // What was said of this node if anything was, or else what was said of them all
+    bool open_at(std::size_t kind, std::uint32_t slot, std::size_t depth) const noexcept
+    {
+        return !get(shut_[kind], slot) && (depth < open_above_ || get(opened_[kind], slot));
+    }
+    void say(std::size_t kind, std::uint32_t slot, bool open)
+    {
+        set(opened_[kind], slot, open);
+        set(shut_[kind], slot, !open);
+    }
+    template <typename Sets>
+    static void forget(Sets& sets) noexcept
+    {
+        for (auto& b : sets)
+            b.clear();
+    }
+
     template <typename Kind>
     void descend(node_id<Kind> id, std::uint16_t depth)
     {
         if (get(hidden_[index<Kind>], id.slot))
             return;
         const std::size_t at = lines_.size();
-        const bool open = depth < open_above_ || get(opened_[index<Kind>], id.slot);
+        const bool open = open_at(index<Kind>, id.slot, depth);
         lines_.push_back(tree_line{index<Kind>, depth, id.slot, open, false});
         bool any = false;
         Tree::for_each_kind([&]<typename Child>(std::type_identity<Child>) {
@@ -201,6 +229,7 @@ private:
 
     const Tree* tree_;
     std::array<bits, Tree::kind_count> opened_{};
+    std::array<bits, Tree::kind_count> shut_{};                    // close(id) since the last open_all or open_to
     std::array<bits, Tree::kind_count> hidden_{};
     std::array<bool, Tree::kind_count> hidden_kind_{};
     std::size_t open_above_ = 0;
