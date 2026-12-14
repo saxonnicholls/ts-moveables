@@ -113,11 +113,13 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
 #include <snicholls/core/meta/type_list.hpp>
+#include <snicholls/core/meta/type_name.hpp>
 #include <snicholls/core/meta/type_tree.hpp>
 
 #include "concurrent_table.hpp"
@@ -134,6 +136,12 @@ using meta::node_id;
 using meta::tree_chain;
 using meta::tree_of;
 using meta::tree_schema;
+
+// The name of a kind, for anything that shows or sends one (the JSON records of tree_stream.hpp): the type's name
+// as the compiler spells it, unless it is specialised:
+//     template <> inline constexpr std::string_view snicholls::tree_kind_name<stock> = "stock";
+template <typename Kind>
+inline constexpr std::string_view tree_kind_name = snicholls::type_name<Kind>();
 
 // For a tree that only holds its rows
 struct no_tree_rules {};
@@ -468,6 +476,15 @@ public:
             return {};
         const std::uint32_t p = s_->template of<Kind>().parent[id.slot].load(std::memory_order_acquire);
         return p == 0 ? node_id<parent_t<Kind>>{} : node_id<parent_t<Kind>>{p - 1};
+    }
+
+    // A node's place among its parent's children of its kind, from 0, in the order they were added (a root's place
+    // among the roots of its kind). It never changes: a screen that lists children in this order lists them the
+    // same way on every machine.
+    template <typename Kind>
+    std::uint32_t ordinal(node_id<Kind> id) const noexcept
+    {
+        return id.slot < s_->capacity ? s_->template of<Kind>().ordinal[id.slot].load(std::memory_order_acquire) : 0;
     }
 
     // f(node_id<Child>) for each child of that kind, the newest first
@@ -842,7 +859,8 @@ private:
 
         level(std::size_t capacity, const Rules& rules)
             : table(table_options(capacity, rules)), waiting(capacity), parent(std::make_unique<link[]>(capacity)),
-              next(std::make_unique<link[]>(capacity)), head(std::make_unique<link[]>(capacity))
+              next(std::make_unique<link[]>(capacity)), head(std::make_unique<link[]>(capacity)),
+              ordinal(std::make_unique<link[]>(capacity))
         {
         }
 
@@ -875,6 +893,7 @@ private:
         std::unique_ptr<link[]> parent;                      // by this kind's slot: its parent
         std::unique_ptr<link[]> next;                        // by this kind's slot: the next child of the same parent
         std::unique_ptr<link[]> head;                        // by the parent's slot: its newest child of this kind
+        std::unique_ptr<link[]> ordinal;                     // by this kind's slot: its place among its siblings
     };
 
     struct state {
@@ -922,10 +941,15 @@ private:
             {
                 if constexpr (!is_root<Kind>) {
                     std::uint32_t first = l.head[parent.slot].load(std::memory_order_acquire);
-                    do
+                    do {
                         l.next[slot].store(first, std::memory_order_release);
-                    while (!l.head[parent.slot].compare_exchange_weak(first, slot + 1, std::memory_order_acq_rel,
-                                                                      std::memory_order_acquire));
+                        // its place among its parent's children of this kind, in the order they were added
+                        l.ordinal[slot].store(first == 0 ? 0 : l.ordinal[first - 1].load(std::memory_order_acquire) + 1,
+                                              std::memory_order_release);
+                    } while (!l.head[parent.slot].compare_exchange_weak(first, slot + 1, std::memory_order_acq_rel,
+                                                                        std::memory_order_acquire));
+                } else {
+                    l.ordinal[slot].store(slot, std::memory_order_release);
                 }
             }
 

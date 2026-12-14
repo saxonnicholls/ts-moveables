@@ -9,6 +9,26 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.19.0] — 2026-12-14
+
+### Added
+
+- **A tree in pure JSON, for a browser** (`concurrent/tree_stream.hpp`): `write_tree_json` (a snapshot: a schema
+  first, an upsert for every node, a count), `publish_tree_json` (every change as an upsert), `read_json_record`
+  (into a `mirror_of<Tree>`), `tree_json_schema`. One JSON text a record, written by snicholls-core's `json_writer`.
+  A root's parent is `null`; integers beyond 2^53, NaN and the infinities, and bytes are strings, and the schema's
+  header says so.
+- `concurrent_tree::ordinal(id)`: a node's place among its parent's children of its kind, in the order they were
+  added; it never changes.
+- `tree_kind_name<Kind>`: the name of a kind for anything that shows or sends one; `table_column_semantics<Row>`: a
+  hint for each column for a front end.
+- `finance/instrument_tree.hpp`: the instrument rows have column names (`table_column_names`) and the kinds short
+  names (`equity`, `option_on_equity`, `option_on_future_on_commodity`).
+
+### Changed
+
+- snicholls-core is pinned at v0.33.0 (was v0.31.0), for its JSON writer and value.
+
 ### Fixed
 
 - A test of the message transports declared a counter after the receiver whose thread adds to it, so the counter

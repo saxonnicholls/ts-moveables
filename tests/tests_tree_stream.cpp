@@ -19,8 +19,11 @@
 #include <snicholls/core/overloaded.hpp>
 
 #include <atomic>
+#include <cstddef>
+#include <limits>
 #include <mutex>
 #include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -201,12 +204,131 @@ void test_tree_is_followed_and_kept_in_a_file()
     pass("tree_stream: a mirror follows a tree under writers, a late node included; a file; a file cut short");
 }
 
+// A small tree of its own, with every sort of cell a JSON record can carry
+struct j_desk {
+    std::int64_t count = 0;
+    bool operator==(const j_desk&) const = default;
+};
+struct j_item {
+    std::int64_t big = 0;
+    double value = 0;
+    bool live = false;
+    std::string label{};
+    std::vector<std::byte> blob{};
+    bool operator==(const j_item& o) const
+    {
+        return big == o.big && live == o.live && label == o.label && blob == o.blob && (value == o.value || (value != value && o.value != o.value));
+    }
+};
+using j_tree = concurrent_tree<tree_chain<j_desk, j_item>>;
+
+void test_tree_as_json_for_a_browser()
+{
+    // names: columns by member, kinds short, derivatives by what they are written on
+    static_assert(tree_kind_name<equity> == "equity" && tree_kind_name<portfolio> == "portfolio");
+    static_assert(tree_kind_name<option<equity>> == "option_on_equity");
+    static_assert(tree_kind_name<option<future<commodity>>> == "option_on_future_on_commodity");
+    static_assert(tree_kind_name<perpetual<crypto>> == "perpetual_on_crypto");
+
+    portfolio_tree tree(portfolio_tree::options{.capacity = 256});
+    const built b = build(tree);
+    std::vector<std::string> records;
+    assert(write_tree_json(tree, [&](std::string_view r) { records.emplace_back(r); }) == tree.size());
+    assert(records.size() == tree.size() + 2);
+
+    // every record is JSON; the first is the schema, the last the count
+    for (const std::string& r : records)
+        assert(basic_json_value::try_parse(r).is_ok());
+    const basic_json_value schema = basic_json_value::parse(records.front());
+    assert(schema.at("op").get<std::string>() == "snapshot_begin" && schema.at("big_integers").get<std::string>() == "string");
+    assert(schema.at("non_finite").get<std::string>() == "string" && schema.at("bytes").get<std::string>() == "hex");
+    assert(schema.at("schema").size() == portfolio_tree::kind_count);
+    const basic_json_value& first = schema.at("schema").at(0);
+    assert(first.at("name").get<std::string>() == "portfolio" && first.at("parent").is_null() && first.at("kind").get<int>() == 0);
+    assert(first.at("columns").at(0).at("name").get<std::string>() == "value" && first.at("columns").at(0).at("type").get<std::string>() == "number");
+    assert(schema.at("schema").at(1).at("parent").get<int>() == 0);                          // a currency hangs from the portfolio
+    assert(records.back() == R"({"v":1,"op":"snapshot_end","count":)" + std::to_string(tree.size()) + "}");
+
+    // one record, to the byte: a root has no parent; a child names its parent's key and its place among its siblings
+    assert(records[1].starts_with(R"({"v":1,"op":"upsert","kind":0,"kind_name":"portfolio","key":1,"parent":null,"ordinal":0,"version":)"));
+    const basic_json_value third_share = [&] {
+        for (const std::string& r : records) {
+            const basic_json_value j = basic_json_value::parse(r);
+            if (j.at("op").get<std::string>() == "upsert" && j.at("kind_name").get<std::string>() == "equity" && j.at("key").get<int>() == 104)
+                return j;
+        }
+        return basic_json_value();
+    }();
+    assert(third_share.at("parent").get<int>() == 36 && third_share.at("ordinal").get<int>() == 2);       // 100, 102, 104 under AUD
+    assert(third_share.at("row").at("quantity").get<double>() == 104.0 && third_share.at("row").at("price").get<double>() == 44.0);
+    assert(third_share.at("version").get<std::uint64_t>() != 0);
+
+    // read back into a mirror: the same nodes, rows and parents
+    mirror_of<portfolio_tree> copy(mirror_of<portfolio_tree>::options{.capacity = 256});
+    for (const std::string& r : records)
+        assert(read_json_record(copy, r));
+    assert(same_nodes(tree, copy));
+    for (const std::string& r : records)                       // twice: nothing is added twice
+        assert(read_json_record(copy, r));
+    assert(same_nodes(tree, copy));
+
+    // a mirror that follows the changes, under writers
+    mirror_of<portfolio_tree> follower(mirror_of<portfolio_tree>::options{.capacity = 256});
+    std::mutex wire;
+    const auto send = [&](std::string_view r) {
+        const std::lock_guard<std::mutex> lock(wire);
+        read_json_record(follower, r);
+    };
+    auto live = publish_tree_json(tree, send);
+    write_tree_json(tree, send);
+    std::vector<std::thread> writers;
+    for (int w = 0; w != 2; ++w)
+        writers.emplace_back([&, w] {
+            for (int r = 0; r != 1500; ++r)
+                tree.update(b.shares[std::size_t((r * 2 + w) % 10)], [r](equity& e) { e.price = 40 + (r % 20) * 0.5; });
+        });
+    for (auto& w : writers)
+        w.join();
+    assert(same_nodes(tree, follower));
+    for (auto& c : live)
+        c.disconnect();
+
+    // what is not a record of this tree is refused, and nothing is thrown
+    assert(!read_json_record(follower, "") && !read_json_record(follower, "[1,2]") && !read_json_record(follower, R"({"v":2,"op":"upsert"})"));
+    assert(!read_json_record(follower, R"({"v":1,"op":"delete","kind":0})") && !read_json_record(follower, R"({"v":1,"op":"upsert","kind":99,"key":1,"row":{}})"));
+    assert(!read_json_record(follower, R"({"v":1,"op":"upsert","kind":3,"key":4242,"parent":777777,"ordinal":0,"version":1,"row":{}})"));       // no such parent
+    assert(!read_json_record(follower, R"({"v":1,"op":"upsert","kind":0,"key":1,"parent":null,"row":{"value":"not a number"}})"));
+    assert(same_nodes(tree, follower));                        // and none of it changed anything
+
+    // every sort of cell: a big integer, a NaN and an infinity as strings, bytes as hex; and all of it back
+    j_tree cells;
+    const auto desk = *cells.add<j_desk>(1, {.count = 2});
+    cells.add<j_item>(desk, 18446744073709551615ull, {.big = -9007199254740993, .value = std::numeric_limits<double>::quiet_NaN(), .live = true,
+                                                      .label = "a \"b\"\n", .blob = {std::byte{0x00}, std::byte{0xab}, std::byte{0xff}}});
+    cells.add<j_item>(desk, 7, {.big = 9007199254740992, .value = -std::numeric_limits<double>::infinity()});
+    std::vector<std::string> out;
+    write_tree_json(cells, [&](std::string_view r) { out.emplace_back(r); });
+    assert(out[2].find(R"("key":"18446744073709551615","parent":1,"ordinal":0)") != std::string::npos);
+    assert(out[2].find(R"("row":{"c0":"-9007199254740993","c1":"NaN","c2":true,"c3":"a \"b\"\n","c4":"00abff"})") != std::string::npos);
+    assert(out[3].find(R"("row":{"c0":9007199254740992,"c1":"-Infinity","c2":false,"c3":"","c4":""})") != std::string::npos);
+    assert(out[0].find(R"({"name":"c4","type":"bytes"})") != std::string::npos);
+    mirror_of<j_tree> cells_copy;
+    for (const std::string& r : out)
+        assert(read_json_record(cells_copy, r));
+    assert(same_nodes(cells, cells_copy));
+    // numbers as numbers for a reader that can hold them
+    write_tree_json(cells, [&](std::string_view r) { out.emplace_back(r); }, tree_json_options{.big_integers_as_strings = false});
+    assert(out[7].find(R"("key":18446744073709551615)") != std::string::npos && out[7].find(R"("c0":-9007199254740993)") != std::string::npos);
+    pass("tree_stream: JSON for a browser: a schema, upserts, ordinals, a mirror that follows; strings for what JSON cannot hold");
+}
+
 } // namespace
 
 void run_tree_stream_tests()
 {
     test_tree_is_written_and_read_back();
     test_tree_is_followed_and_kept_in_a_file();
+    test_tree_as_json_for_a_browser();
 }
 
 #else

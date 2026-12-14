@@ -158,7 +158,7 @@ Moved-from objects are always left valid and usable.
 | `concurrent/concurrent_table.hpp` | `concurrent_table<Row, Key, Params>`, `table_change`, `table_handle`, `table_connection`, `link` (C++20, with core); the row contract in `concepts/table_row.hpp` and `interfaces/table_row.hpp` | a mutex and a map | not copyable | not moveable in this version |
 | `concurrent/concurrent_tree.hpp` | `concurrent_tree<Schema, Rules>`, `tree_schema`, `child_of`, `tree_of`, `node`, `tree_chain`, `node_id<Kind>` (C++20, with core) | a tree of pointers under one mutex | not copyable; `clone()` | moveable |
 | `concurrent/tree_query.hpp` | `ancestor`, `is_under`, `for_each_descendant`, `select`, `fold`, `map_reduce`, `tree_row<Kind>` (C++20, with core) | — | — | — |
-| `concurrent/tree_stream.hpp` | `write_tree`, `publish_tree`, `read_record`, `save_tree`, `load_tree`, `mirror_of<Tree>` (C++20, with core) | — | — | — |
+| `concurrent/tree_stream.hpp` | `write_tree`, `publish_tree`, `read_record`, `save_tree`, `load_tree`, `mirror_of<Tree>`; in JSON: `write_tree_json`, `publish_tree_json`, `read_json_record`, `tree_json_schema` (C++20, with core) | — | — | — |
 | `concurrent/tree_view.hpp` | `tree_view<Tree>`, `tree_line`, `table_view<Table>` (C++20, with core) | — | copyable | moveable |
 | `finance/instrument_tree.hpp` | `instruments::portfolio_tree`, `portfolio`, `currency`, `equity`, `bond`, `crypto`, `option<U>`, `future<U>`, `perpetual<U>`, `swap_on<U>`, …, `instrument_rules` (C++20, with core) | — | as the tree | as the tree |
 | `concurrent/treiber_stack.hpp` | `treiber_stack<T>` (unbounded, lock-free LIFO) | `boost::lockfree::stack` | — | quiescent, contents transfer |
@@ -951,6 +951,37 @@ a JSON codec gives rows a person or a browser can read, base64 rows that go thro
 
 Nodes are known by their keys, not their ids, and the two ends are compiled with the same schema. The tree that
 reads has no rules: a record carries the whole row, sums included.
+
+**For a browser: pure JSON.** The same stream with no binary frame, one JSON text a record, written by
+snicholls-core's `json_writer` (the bytes nlohmann would write):
+
+```cpp
+write_tree_json(tree, [&](std::string_view json) { socket.broadcast(json); });               // a snapshot
+auto live = publish_tree_json(tree, [&](std::string_view json) { socket.broadcast(json); }); // and every change
+```
+
+```json
+{"v":1,"op":"snapshot_begin","big_integers":"string","non_finite":"string","bytes":"hex","schema":[
+  {"kind":0,"name":"portfolio","parent":null,"columns":[{"name":"value","type":"number"}, ...]}, ...]}
+{"v":1,"op":"upsert","kind":3,"kind_name":"equity","key":1001,"parent":36,"ordinal":0,"version":7,
+ "row":{"quantity":500.0,"cost":44.0,"price":46.0, ...}}
+{"v":1,"op":"snapshot_end","count":751}
+```
+
+- **The schema comes first**, so a client builds its tables from it with no generated code: every kind, its
+  parent kind, and each column's name and type.
+- **One operation.** An upsert carries the whole row, so a record can be applied twice, a stream joined late, and
+  a lost record is made good by the next for that node. `version` is the row's, to drop a record that is older.
+- **`parent` is the parent's key, `null` for a root; `ordinal` is the node's place among its siblings** in the order
+  they were added, so every client lists children the same way.
+- **What JSON cannot hold is a string**, and the header says so once: integers beyond 2^53 as their digits, NaN and
+  the infinities by name, bytes as lower-case hexadecimal.
+- **Names:** a kind is `tree_kind_name<Kind>` (the type's name unless specialised); a column is its
+  `table_column_names` entry, or `c<n>`; a column may carry a `semantic` hint for a front end
+  (`table_column_semantics<Row>`, or `column_semantic(i)` in a row type's own traits).
+- `read_json_record(mirror, json)` applies a record to a `mirror_of<Tree>`, for a C++ follower and for tests.
+
+A cell whose type has no run-time value in a row (a plain struct inside a row) is sent as `null`.
 
 ### On a screen (`concurrent/tree_view.hpp`)
 
@@ -2332,7 +2363,7 @@ The library exports the interface target `snicholls::ts_moveables`, which carrie
 include(FetchContent)
 FetchContent_Declare(ts_moveables
     GIT_REPOSITORY https://github.com/saxonnicholls/ts-moveables.git
-    GIT_TAG v1.18.0)
+    GIT_TAG v1.19.0)
 FetchContent_MakeAvailable(ts_moveables)
 
 target_link_libraries(my_app PRIVATE snicholls::ts_moveables)

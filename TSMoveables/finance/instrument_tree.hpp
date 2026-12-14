@@ -92,6 +92,10 @@
 
 #include <snicholls/core/finance/instruments.hpp>
 
+#include <array>
+#include <cstddef>
+#include <string_view>
+
 #include "../concurrent/concurrent_tree.hpp"
 
 namespace snicholls::instruments {
@@ -103,5 +107,75 @@ using namespace snicholls::finance::instruments;
 using portfolio_tree = concurrent_tree<portfolio_shape, instrument_rules>;
 
 } // namespace snicholls::instruments
+
+// ---- names, for a screen and for JSON ------------------------------------------------------------------------------
+//
+// Columns by their member names; kinds by a short name: "equity", "option_on_equity", "option_on_future_on_commodity".
+
+namespace snicholls {
+
+template <>
+inline constexpr std::array<std::string_view, 5> table_column_names<instruments::portfolio> = {
+    "value", "pnl", "benchmark_return", "performance", "relative_performance"};
+template <>
+inline constexpr std::array<std::string_view, 5> table_column_names<instruments::currency> = {"fx", "local_value", "local_pnl", "value", "pnl"};
+template <typename Kind>
+inline constexpr std::array<std::string_view, 12> table_column_names<instruments::holding<Kind>> = {
+    "quantity", "cost", "price", "multiplier", "accrued", "fx", "below_value", "below_pnl", "local_value", "local_pnl", "value", "pnl"};
+template <typename Underlying, typename Kind>
+inline constexpr std::array<std::string_view, 16> table_column_names<instruments::derivative<Underlying, Kind>> = {
+    "quantity", "cost", "price", "multiplier", "accrued", "fx", "below_value", "below_pnl", "local_value", "local_pnl", "value", "pnl",
+    "underlying_price", "strike", "expiry", "call"};
+
+namespace instruments::detail {
+template <typename Tag>
+inline constexpr std::string_view word{};
+template <> inline constexpr std::string_view word<kinds::cash> = "cash";
+template <> inline constexpr std::string_view word<kinds::equity> = "equity";
+template <> inline constexpr std::string_view word<kinds::fund> = "fund";
+template <> inline constexpr std::string_view word<kinds::index> = "market_index";
+template <> inline constexpr std::string_view word<kinds::bond> = "bond";
+template <> inline constexpr std::string_view word<kinds::rate> = "reference_rate";
+template <> inline constexpr std::string_view word<kinds::credit> = "credit";
+template <> inline constexpr std::string_view word<kinds::fx_pair> = "fx_pair";
+template <> inline constexpr std::string_view word<kinds::commodity> = "commodity";
+template <> inline constexpr std::string_view word<kinds::crypto> = "crypto";
+template <> inline constexpr std::string_view word<kinds::option> = "option";
+template <> inline constexpr std::string_view word<kinds::future> = "future";
+template <> inline constexpr std::string_view word<kinds::forward> = "forward";
+template <> inline constexpr std::string_view word<kinds::swap> = "swap";
+template <> inline constexpr std::string_view word<kinds::warrant> = "warrant";
+template <> inline constexpr std::string_view word<kinds::cfd> = "cfd";
+template <> inline constexpr std::string_view word<kinds::perpetual> = "perpetual";
+
+// "<what it is>_on_<what it is written on>", made when the program is compiled
+template <const std::string_view& What, const std::string_view& On>
+struct written_on {
+    static constexpr auto chars = [] {
+        std::array<char, What.size() + 4 + On.size()> out{};
+        std::size_t at = 0;
+        for (const char c : What)
+            out[at++] = c;
+        for (const char c : std::string_view("_on_"))
+            out[at++] = c;
+        for (const char c : On)
+            out[at++] = c;
+        return out;
+    }();
+    static constexpr std::string_view name{chars.data(), chars.size()};
+};
+} // namespace instruments::detail
+
+template <>
+inline constexpr std::string_view tree_kind_name<instruments::portfolio> = "portfolio";
+template <>
+inline constexpr std::string_view tree_kind_name<instruments::currency> = "currency";
+template <typename Kind>
+inline constexpr std::string_view tree_kind_name<instruments::holding<Kind>> = instruments::detail::word<Kind>;
+template <typename Underlying, typename Kind>
+inline constexpr std::string_view tree_kind_name<instruments::derivative<Underlying, Kind>> =
+    instruments::detail::written_on<instruments::detail::word<Kind>, tree_kind_name<Underlying>>::name;
+
+} // namespace snicholls
 
 #endif /* ts_moveables_instrument_tree_hpp */
