@@ -9,6 +9,17 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.19.2] — 2026-12-14
+
+### Fixed
+
+- **`async_executor` could lose a call submitted while it was being destroyed** (`concurrent/eventual.hpp`). It
+  had no destructor of its own: its futures were destroyed without its lock, so a call still running that
+  submitted another (the next stage of an `eventual`) wrote into the vector being destroyed, a data race, and that
+  call's thread was not waited for. ThreadSanitizer saw it once in twenty stress runs. It now waits as
+  `thread_executor` does: it takes what was submitted under its lock, waits for it, and repeats until nothing is
+  left. `join()` does the same before it is destroyed.
+
 ## [1.19.1] — 2026-12-14
 
 ### Fixed

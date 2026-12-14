@@ -1195,6 +1195,27 @@ void run_eventual_tests()
         basics(async, "eventual: the same through std::async (async_executor)");
     }
     {
+        // a call that submits another while the executor is being destroyed: both are waited for
+        for (int round = 0; round != 20; ++round) {
+            std::atomic<int> ran{0};
+            {
+                async_executor async;
+                async.submit([&] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    async.submit([&] { ran.fetch_add(1); });
+                    ran.fetch_add(1);
+                });
+            }
+            assert(ran.load() == 2);
+        }
+        thread_executor threads;
+        std::atomic<int> ran{0};
+        threads.submit([&] { threads.submit([&] { ran.fetch_add(1); }); });
+        threads.join();
+        assert(ran.load() == 1);
+        pass("eventual: an executor waits, when destroyed or joined, for what its calls submit");
+    }
+    {
         inline_executor here;
         basics(here, "eventual: the same on the calling thread (inline_executor)");
     }

@@ -1500,12 +1500,14 @@ namespace snicholls
         std::vector<std::thread> threads_;
     };
 
-    // Each call through std::async(std::launch::async). Its calls are waited for when it is destroyed.
+    // Each call through std::async(std::launch::async). Its calls are waited for when it is destroyed, or at
+    // join(), including calls that a call submits while it is being waited for.
     class async_executor {
     public:
         async_executor() = default;
         async_executor(const async_executor&) = delete;
         async_executor& operator=(const async_executor&) = delete;
+        ~async_executor() { join(); }
 
         template <typename F>
         void submit(F&& f)
@@ -1513,6 +1515,22 @@ namespace snicholls
             auto running = std::async(std::launch::async, std::forward<F>(f));
             std::lock_guard<std::mutex> lock(mutex_);
             running_.push_back(std::move(running));
+        }
+
+        // Waits for every call submitted so far, and for what those submit
+        void join()
+        {
+            for (;;) {
+                std::vector<std::future<void>> mine;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    mine.swap(running_);
+                }
+                if (mine.empty())
+                    return;
+                for (auto& f : mine)
+                    f.wait();
+            }
         }
 
     private:
