@@ -33,6 +33,8 @@
 #ifndef ts_moveables_utils_cpu_relax_hpp
 #define ts_moveables_utils_cpu_relax_hpp
 
+#include <thread>
+
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -57,6 +59,36 @@ inline void cpu_relax() noexcept
     // Any other architecture: the loop is still correct, just less polite.
 #endif
 }
+
+// A spin wait that cannot convoy: cpu_relax() on every spin, and every
+// `Spins` spins it gives the timeslice up. A loop that only relaxes keeps its
+// core for the whole timeslice; when there are more waiters than cores, the
+// thread it is waiting for may be the one off the CPU, and every handoff then
+// costs a context switch. (mpmc_queue's waiting forms did exactly that on a
+// 3-core CI runner under TSan: 240,000 handoffs, each a timeslice.) A
+// yield every 1024 spins costs nothing measurable while the waiter has its
+// own core.
+//
+//     utils::spin_pause pause;
+//     while (!ready()) pause();
+template <unsigned Spins = 1024>
+class basic_spin_pause
+{
+public:
+    void operator()() noexcept
+    {
+        cpu_relax();
+        if (++spins_ == Spins) {
+            spins_ = 0;
+            std::this_thread::yield();
+        }
+    }
+
+private:
+    unsigned spins_ = 0;
+};
+
+using spin_pause = basic_spin_pause<>;
 
 } // namespace utils
 } // namespace snicholls

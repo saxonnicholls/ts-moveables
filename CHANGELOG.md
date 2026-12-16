@@ -29,8 +29,14 @@ Queues chosen by use case, faster where it was measured, with good ideas from Er
   compile time, `twin_select` and `queue_twins<T>::make(name)` at run time.
 - **`mpmc_queue` waiting forms**, `emplace_wait`, `push_wait`, `pop_wait` (after Rigtorp): a ticket taken with
   `fetch_add`, then a wait on its cell. 1.7 to 3 times the try forms under contention, and at or above Rigtorp's
-  blocking forms. Not lock-free, which the header says. Also `try_push`, `try_emplace` (P0260's names; `push` is
-  unchanged) and `roles()`.
+  blocking forms. Not lock-free, which the header says. A waiter yields every 1024 spins (`utils::spin_pause`), so
+  waiters that outnumber the cores do not convoy: spinning alone, the test's seven threads on a 3-core macOS CI
+  runner under TSan took hours, and on 2 or 3 pinned Linux cores did not finish in 4 minutes where the yielding
+  form finishes in under 100 seconds. Also `try_push`, `try_emplace` (P0260's names; `push` is unchanged) and
+  `roles()`.
+- **`utils::spin_pause`** (`utils/cpu_relax.hpp`): the spin wait that cannot convoy, `cpu_relax()` on every spin and
+  a yield every 1024. The `mpmc_queue` waiting forms and `moveable_spin_lock` use it; the lock's loop was the same,
+  written inline.
 - **`spsc_layout`** for `circular_buffer<T, N, Layout, Allocator>`: `compact`, the default and the layout up to 1.19,
   and `low_latency` (after Rigtorp: 128-byte spacing, and a private copy of the consumer's own index), whose round
   trip is 20-30% shorter. Also `try_consume(f)`, `front()`/`pop()`, an `Allocator` parameter, a constexpr mask for a

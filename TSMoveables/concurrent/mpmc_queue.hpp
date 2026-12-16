@@ -224,7 +224,8 @@ namespace snicholls
         //
         // Not lock-free: a thread that takes a ticket and is then descheduled holds up whoever takes the
         // ticket one lap later. They wait without bound (a full queue for emplace_wait, an empty one for
-        // pop_wait), spinning with a pause; do not destroy or move the queue while any thread is inside one.
+        // pop_wait), spinning with a pause and yielding every 1024 spins (utils::spin_pause), so waiters that
+        // outnumber the cores do not convoy; do not destroy or move the queue while any thread is inside one.
         // Mixed freely with the try forms: a try form never takes a ticket it cannot use at once. While
         // pop_wait callers outnumber what is queued, size() reads 0; while emplace_wait callers wait on a
         // full queue, it can read more than capacity().
@@ -237,9 +238,9 @@ namespace snicholls
                 const std::size_t pos = enqueue_pos_.fetch_add(1, std::memory_order_relaxed);
                 cell* c = &buffer_[pos & mask_];
                 // Acquire: pairs with the release that emptied this cell a lap ago
-                while (c->seq.load(std::memory_order_acquire) != pos) {
-                    utils::cpu_relax();
-                }
+                utils::spin_pause pause;
+                while (c->seq.load(std::memory_order_acquire) != pos)
+                    pause();
                 ::new (c->storage) T(std::forward<Args>(args)...);
                 c->seq.store(pos + 1, std::memory_order_release);
             }
@@ -253,18 +254,18 @@ namespace snicholls
             const std::size_t pos = dequeue_pos_.fetch_add(1, std::memory_order_relaxed);
             cell* c = &buffer_[pos & mask_];
             // Acquire: pairs with the producer's release that published the element
-            while (c->seq.load(std::memory_order_acquire) != pos + 1) {
-                utils::cpu_relax();
-            }
+            utils::spin_pause pause;
+            while (c->seq.load(std::memory_order_acquire) != pos + 1)
+                pause();
             take_into(c, pos, out);
         }
 
         T pop_wait() noexcept {
             const std::size_t pos = dequeue_pos_.fetch_add(1, std::memory_order_relaxed);
             cell* c = &buffer_[pos & mask_];
-            while (c->seq.load(std::memory_order_acquire) != pos + 1) {
-                utils::cpu_relax();
-            }
+            utils::spin_pause pause;
+            while (c->seq.load(std::memory_order_acquire) != pos + 1)
+                pause();
             return take(c, pos);
         }
 
