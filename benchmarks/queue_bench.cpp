@@ -46,11 +46,6 @@
 #include <thread>
 #include <vector>
 
-#include <sys/mman.h>
-#if defined(__APPLE__)
-#include <mach/vm_statistics.h>
-#endif
-
 #if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
 #define QUEUE_BENCH_RDTSC 1
@@ -61,10 +56,13 @@
 #include "concurrent/mpmc_queue.hpp"
 #include "concurrent/thread_placement.hpp"
 
+#include "support/page_allocator.hpp"
+
 #include <rigtorp/MPMCQueue.h>
 #include <rigtorp/SPSCQueue.h>
 
 using namespace snicholls;
+using namespace snicholls::bench;
 using clock_type = std::chrono::steady_clock;
 
 namespace {
@@ -116,82 +114,6 @@ inline std::int64_t key(const text& t) noexcept
 }
 
 void pin_self(int core) { (void)this_thread::pin(core); }
-
-// ------------------------------------------------------------------------------------------- huge pages
-//
-// A benchmark-only allocator for the slot array: 2 MB pages where the system gives them (MAP_HUGETLB on Linux,
-// else transparent huge pages by madvise; VM_FLAGS_SUPERPAGE_SIZE_2MB on Intel macOS), 4 KB pages from mmap
-// otherwise; last_kind says what the last allocation got. Huge = false is the control: 4 KB pages from mmap,
-// touched before the run like the huge ones, so page size is the only difference.
-
-enum class page_kind { none, huge, transparent, small };
-inline std::atomic<page_kind> last_kind{page_kind::none};
-inline const char* page_kind_name(page_kind k)
-{
-    switch (k) {
-    case page_kind::huge: return "2 MB pages";
-    case page_kind::transparent: return "THP requested (madvise)";
-    case page_kind::small: return "4 KB pages (huge refused)";
-    default: return "-";
-    }
-}
-
-template <typename T, bool Huge = true>
-struct page_allocator {
-    using value_type = T;
-    static constexpr std::size_t huge = std::size_t(2) << 20;
-
-    template <typename U>
-    struct rebind {
-        using other = page_allocator<U, Huge>;
-    };
-    page_allocator() = default;
-    template <typename U>
-    page_allocator(const page_allocator<U, Huge>&) noexcept {}
-
-    static std::size_t rounded(std::size_t n) { return (n * sizeof(T) + huge - 1) / huge * huge; }
-
-    T* allocate(std::size_t n)
-    {
-        const std::size_t bytes = rounded(n);
-        void* p = MAP_FAILED;
-        if (!Huge) {
-            p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        } else {
-#if defined(__linux__)
-        p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
-        if (p != MAP_FAILED) {
-            last_kind = page_kind::huge;
-        } else {
-            p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p != MAP_FAILED)
-                last_kind = ::madvise(p, bytes, MADV_HUGEPAGE) == 0 ? page_kind::transparent : page_kind::small;
-        }
-#elif defined(__APPLE__) && defined(__x86_64__)
-        p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, VM_FLAGS_SUPERPAGE_SIZE_2MB, 0);
-        if (p != MAP_FAILED) {
-            last_kind = page_kind::huge;
-        } else {
-            p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-            last_kind = page_kind::small;
-        }
-#else
-        p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        last_kind = page_kind::small;
-#endif
-        }
-        if (p == MAP_FAILED)
-            throw std::bad_alloc();
-        std::memset(p, 0, bytes);   // touch every page now, not inside the timed run
-        return static_cast<T*>(p);
-    }
-    void deallocate(T* p, std::size_t n) noexcept { ::munmap(p, rounded(n)); }
-
-    template <typename U>
-    bool operator==(const page_allocator<U, Huge>&) const noexcept { return true; }
-    template <typename U>
-    bool operator!=(const page_allocator<U, Huge>&) const noexcept { return false; }
-};
 
 // --------------------------------------------------------------------------------- one face for every queue
 //

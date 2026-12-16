@@ -9,6 +9,21 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+### Added
+
+- **`benchmarks/suffix_array_bench.cpp`** (`make bench-suffix-array`): suffix array builds on DNA, prose-like,
+  random and highly repetitive texts, every result checked equal to libsais's: the demos' parallel prefix doubling
+  against libsais v2.12.3 (Ilya Grebnov, Apache-2.0) and divsufsort 2.0.1 (Yuta Mori, MIT), now benchmark-only
+  submodules; `SA_OPENMP=1` adds libsais on its OpenMP threads, and `--pages` its runs over 4 KB and 2 MB pages.
+  The baseline the parallel driver on snicholls-core's `sa_is` is to beat: at 256 MB, libsais builds 13-21 MB/s
+  on one thread and 43-70 MB/s on 32, and prefix doubling on 32 workers is a tenth of one libsais thread.
+
+### Changed
+
+- **`benchmarks/support/page_allocator.hpp`**: the 2 MB page allocator, out of `queue_bench.cpp`, so both
+  benchmarks share one. Its 4 KB control now opts out of transparent huge pages on Linux (`MADV_NOHUGEPAGE`),
+  without which a system set to "always" gave the control huge pages too.
+
 ## [1.20.0] — 2026-12-16
 
 Queues chosen by use case, faster where it was measured, with good ideas from Erik Rigtorp's SPSCQueue and MPMCQueue

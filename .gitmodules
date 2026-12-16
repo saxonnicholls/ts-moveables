@@ -14,3 +14,11 @@
 	path = third_party/MPMCQueue
 	url = https://github.com/rigtorp/MPMCQueue.git
 	shallow = true
+[submodule "third_party/libsais"]
+	path = third_party/libsais
+	url = https://github.com/IlyaGrebnov/libsais.git
+	shallow = true
+[submodule "third_party/libdivsufsort"]
+	path = third_party/libdivsufsort
+	url = https://github.com/y-256/libdivsufsort.git
+	shallow = true

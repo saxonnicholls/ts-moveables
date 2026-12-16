@@ -17,6 +17,7 @@
 #   make demo-transports         a quote feed over UDP, TCP, WebSocket and in memory, through one interface
 #   make bench-transport         the carriers against each other and against sockets by hand
 #   make bench-queue             circular_buffer and mpmc_queue against Rigtorp's SPSCQueue and MPMCQueue
+#   make bench-suffix-array      suffix array builds against libsais and divsufsort
 #   make demo-lz-tree   one Lempel-Ziv tree built by many threads, from a function that knows nothing of threads
 #   make demo-hazard  hazard pointers: a table replaced under readers, a pipeline, a session table, an order book
 #   make demo-remote  remote execution: client and workers over loopback (C++20, POSIX)
@@ -576,12 +577,45 @@ bench-table: build/table_bench
 # The bounded queues against Erik Rigtorp's (MIT, benchmark-only submodules pinned at their release tags):
 # circular_buffer against SPSCQueue, mpmc_queue against MPMCQueue. SPSC throughput and round trip, MPMC throughput.
 RIGTORP_INC := -Ithird_party/SPSCQueue/include -Ithird_party/MPMCQueue/include
-build/queue_bench: benchmarks/queue_bench.cpp $(HEADERS) | build
+build/queue_bench: benchmarks/queue_bench.cpp benchmarks/support/page_allocator.hpp $(HEADERS) | build
 	@test -f third_party/SPSCQueue/include/rigtorp/SPSCQueue.h || { echo "run: git submodule update --init third_party/SPSCQueue third_party/MPMCQueue"; exit 1; }
 	$(CXX) $(CORE_INC) $(RIGTORP_INC) -ITSMoveables -std=c++20 -O3 -DNDEBUG -pthread benchmarks/queue_bench.cpp -o $@ $(LDLIBS)
 
 bench-queue: build/queue_bench
 	./build/queue_bench
+
+# Suffix array builds against libsais (Apache-2.0) and divsufsort (MIT), benchmark-only submodules pinned at their
+# release tags, both single-threaded. divsufsort is built by its own CMake (its headers are generated).
+SA_LIBS_INC := -Ithird_party/libsais/include -Ibuild/divsufsort/include
+# SA_OPENMP=1 also builds libsais on OpenMP threads, for its multi-threaded rows (macOS: brew install libomp)
+ifeq ($(SA_OPENMP),1)
+  ifeq ($(shell uname),Darwin)
+    SA_OMP_FLAGS := -Xpreprocessor -fopenmp -I$(shell brew --prefix libomp)/include
+    SA_OMP_LIBS := -L$(shell brew --prefix libomp)/lib -lomp
+  else
+    SA_OMP_FLAGS := -fopenmp
+    SA_OMP_LIBS := -fopenmp
+  endif
+  SA_OMP_FLAGS += -DLIBSAIS_OPENMP
+endif
+# One object for each mode, so switching SA_OPENMP never links the other mode's object
+LIBSAIS_O := build/libsais$(if $(filter 1,$(SA_OPENMP)),_omp,).o
+$(LIBSAIS_O): third_party/libsais/src/libsais.c | build
+	@test -f $< || { echo "run: git submodule update --init third_party/libsais third_party/libdivsufsort"; exit 1; }
+	$(CC) -O3 -DNDEBUG $(SA_OMP_FLAGS) -Ithird_party/libsais/include -c $< -o $@
+
+build/divsufsort/lib/libdivsufsort.a: | build
+	@test -f third_party/libdivsufsort/lib/divsufsort.c || { echo "run: git submodule update --init third_party/libsais third_party/libdivsufsort"; exit 1; }
+	cmake -S third_party/libdivsufsort -B build/divsufsort -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release \
+	    -DBUILD_EXAMPLES=OFF -DUSE_OPENMP=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 > /dev/null 2>&1
+	cmake --build build/divsufsort > /dev/null
+
+build/suffix_array_bench: benchmarks/suffix_array_bench.cpp benchmarks/support/page_allocator.hpp demos/text_index/suffix_array.hpp $(LIBSAIS_O) build/divsufsort/lib/libdivsufsort.a $(HEADERS) | build
+	$(CXX) $(CORE_INC) $(SA_LIBS_INC) $(SA_OMP_FLAGS) -ITSMoveables -std=c++20 -O3 -DNDEBUG -pthread \
+	    benchmarks/suffix_array_bench.cpp $(LIBSAIS_O) build/divsufsort/lib/libdivsufsort.a -o $@ $(SA_OMP_LIBS) $(LDLIBS)
+
+bench-suffix-array: build/suffix_array_bench
+	./build/suffix_array_bench
 
 # The message transports (net/udp_messages.hpp, net/tcp_messages.hpp, http/ws_messages.hpp, and the queue and the
 # packing around any of them), on snicholls-core's message_transport contract. Their tests are in the main suite.
@@ -791,6 +825,6 @@ xcode:
 clean:
 	rm -rf build
 
-.PHONY: demo-try-catch-finally demo-portfolio-table bench-table bench-queue demo-browser-clock demo-transports bench-transport bench-transport-scaling
+.PHONY: demo-try-catch-finally demo-portfolio-table bench-table bench-queue bench-suffix-array demo-browser-clock demo-transports bench-transport bench-transport-scaling
 .PHONY: xcode demo-portfolio-tree demo-telemetry-tree demo-disaster-response bench-tree
 .PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard bench-hazard-docker demo-eventual demo-lz-tree bench-eventual test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean
