@@ -1620,6 +1620,23 @@ resumes after a kill. It happens once; every later run reopens the index in 0.3 
 A reader that never grows its files can pass `.reserve = 0` to reserve only each file's size: on macOS, reserving
 and releasing 64 GiB of address space costs about 0.25 ms a file.
 
+**On real DNA:** `make demo-genome` downloads human chromosome 21 (UCSC hg38, 12 MB compressed, checked against its
+SHA-256, kept in `~/.cache/snicholls/genomes`) and indexes its 46.7 million bases with the same demo. It reports what
+it read: 14.2% N, 44.4% soft-masked repeats, GC 40.9%, and CpG at 0.28 of what the base composition predicts. Then it
+searches both strands for a restriction site, a TATA box, the telomere repeat, the start of an Alu element, a CpG run
+and a nonsense sequence. Each count is checked against a scan of the whole chromosome: about 10 µs from the index,
+against 100 to 270 ms for the scan, with positions 1-based as genome browsers show them. On the development machine
+the build took 79 s and the index is 241 MB; reopening it takes 1.4 s. Pass `--fasta F` to index any other FASTA
+file.
+
+**How fast the build is:** `make bench-suffix-array` builds suffix arrays of DNA, English text, random bytes and
+repetitive text with the demo's builder, beside [libsais](https://github.com/IlyaGrebnov/libsais) and
+[divsufsort](https://github.com/y-256/libdivsufsort) (benchmark-only submodules), and checks every result against
+libsais. `SA_OPENMP=1` adds libsais's OpenMP build; `--size=MB` and `--pages` (4 KB against 2 MB pages) are its
+options. At 256 MB, single-threaded libsais builds 13 to 21 MB/s on the development machine, divsufsort a quarter to a
+half of that, and the demo's prefix-doubling builder a tenth to a sixth. Faster construction (SA-IS, with LCP) is
+coming in snicholls-core.
+
 `make test-mmap` runs the tests. Set `TSM_MMAP_SMALL_FS=/some/small/fs` to include the full-disk test. The
 `mmap/` headers need snicholls-core 0.8.0 or later.
 
@@ -2356,6 +2373,8 @@ make asan    # the same tests under Address + UB Sanitizers
 make demo    # build and run the demo
 make bench   # dependency-free throughput benchmarks (ring vs mutex/spin/cv baselines)
 make bench-compare   # head-to-head vs moodycamel (fetches its headers on demand; not a dependency)
+make bench-suffix-array   # suffix array builds against libsais and divsufsort
+make demo-genome     # human chromosome 21, indexed and searched (downloads 12 MB once)
 
 make test STD=c++17   # any target can be built against a different standard
 ```
