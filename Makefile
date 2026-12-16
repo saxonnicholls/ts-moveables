@@ -16,6 +16,7 @@
 #   make demo-disaster-response  a mass-casualty response as a tree twelve levels deep: the picture up, orders down
 #   make demo-transports         a quote feed over UDP, TCP, WebSocket and in memory, through one interface
 #   make bench-transport         the carriers against each other and against sockets by hand
+#   make bench-queue             circular_buffer and mpmc_queue against Rigtorp's SPSCQueue and MPMCQueue
 #   make demo-lz-tree   one Lempel-Ziv tree built by many threads, from a function that knows nothing of threads
 #   make demo-hazard  hazard pointers: a table replaced under readers, a pipeline, a session table, an order book
 #   make demo-remote  remote execution: client and workers over loopback (C++20, POSIX)
@@ -572,6 +573,16 @@ build/table_bench: benchmarks/table_bench.cpp $(HEADERS) | build
 bench-table: build/table_bench
 	./build/table_bench
 
+# The bounded queues against Erik Rigtorp's (MIT, benchmark-only submodules pinned at their release tags):
+# circular_buffer against SPSCQueue, mpmc_queue against MPMCQueue. SPSC throughput and round trip, MPMC throughput.
+RIGTORP_INC := -Ithird_party/SPSCQueue/include -Ithird_party/MPMCQueue/include
+build/queue_bench: benchmarks/queue_bench.cpp $(HEADERS) | build
+	@test -f third_party/SPSCQueue/include/rigtorp/SPSCQueue.h || { echo "run: git submodule update --init third_party/SPSCQueue third_party/MPMCQueue"; exit 1; }
+	$(CXX) $(CORE_INC) $(RIGTORP_INC) -ITSMoveables -std=c++20 -O3 -DNDEBUG -pthread benchmarks/queue_bench.cpp -o $@ $(LDLIBS)
+
+bench-queue: build/queue_bench
+	./build/queue_bench
+
 # The message transports (net/udp_messages.hpp, net/tcp_messages.hpp, http/ws_messages.hpp, and the queue and the
 # packing around any of them), on snicholls-core's message_transport contract. Their tests are in the main suite.
 # The demo is a quote feed over every carrier through one interface, and verifies itself; the benchmark sets the
@@ -780,6 +791,6 @@ xcode:
 clean:
 	rm -rf build
 
-.PHONY: demo-try-catch-finally demo-portfolio-table bench-table demo-browser-clock demo-transports bench-transport bench-transport-scaling
+.PHONY: demo-try-catch-finally demo-portfolio-table bench-table bench-queue demo-browser-clock demo-transports bench-transport bench-transport-scaling
 .PHONY: xcode demo-portfolio-tree demo-telemetry-tree demo-disaster-response bench-tree
 .PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard bench-hazard-docker demo-eventual demo-lz-tree bench-eventual test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean

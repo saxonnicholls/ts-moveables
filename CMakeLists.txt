@@ -7,7 +7,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ts_moveables
-    VERSION 1.19.3
+    VERSION 1.20.0
     DESCRIPTION "Thread Safe Moveable Objects - moveable wrappers for the immovable C++ synchronisation primitives"
     HOMEPAGE_URL "https://github.com/saxonnicholls/ts-moveables"
     LANGUAGES CXX)
@@ -37,7 +37,7 @@ target_link_libraries(ts_moveables INTERFACE Threads::Threads)
 if(NOT TARGET snicholls::core)
     add_subdirectory(third_party/core EXCLUDE_FROM_ALL)
 endif()
-snicholls_core_require(0.33.0)
+snicholls_core_require(0.36.0)
 # In the build tree: the include directory of whichever copy of core won. Installed: ts-moveables ships the one core
 # header it uses (constexpr_for.hpp, standard library only) in its own tree, include/ts_moveables/core, so an
 # installed ts-moveables needs no installed core, and an installed core elsewhere is never overwritten. The header's
@@ -72,6 +72,7 @@ if(TS_MOVEABLES_BUILD_TESTS)
         tests/tests_disruptor.cpp
         tests/tests_signal.cpp
         tests/tests_mpmc_queue.cpp
+        tests/tests_queue_twins.cpp
         tests/tests_seqlock.cpp
         tests/tests_thread_pool.cpp
         tests/tests_parallel_for.cpp
@@ -108,12 +109,14 @@ if(TS_MOVEABLES_BUILD_TESTS)
         tests/concepts/ws_extension_test.cpp
         tests/concepts/loop_clock_test.cpp
         tests/concepts/table_row_test.cpp
+        tests/concepts/bounded_queue_test.cpp
         tests/interfaces/transport_delegate_test.cpp
         tests/interfaces/hazard_reclamation_test.cpp
         tests/interfaces/protocol_delegate_test.cpp
         tests/interfaces/ws_extension_test.cpp
         tests/interfaces/loop_clock_test.cpp
-        tests/interfaces/table_row_test.cpp)
+        tests/interfaces/table_row_test.cpp
+        tests/interfaces/bounded_queue_test.cpp)
     target_link_libraries(ts_moveables_tests PRIVATE snicholls::ts_moveables)
     if(MSVC)
         # tests_eventual.cpp instantiates more templates than an object file's default section limit holds (C1128)

@@ -150,9 +150,9 @@ Moved-from objects are always left valid and usable.
 | `concurrent/synchronized.hpp` | `synchronized<T, M>` / `synchronized_waitable<T, M>` | `folly::Synchronized` / P0290 | locked | locked / checked |
 | `concurrent/synchronized_heterogeneous.hpp` | `synchronized_variant<Ts...>`, `synchronized_tuple<Ts...>`, `synchronized_any`, `synchronized_type_map`, `synchronized_bag` | — | locked | locked |
 | `concurrent/seqlock.hpp` | `seqlock<T>` — one writer, many lock-free readers, trivially copyable `T` | Linux kernel `seqlock_t` / folly | — | quiescent |
-| `concurrent/circular_buffer.hpp` | `circular_buffer<T>` / `circular_buffer<T, N>` | `boost::lockfree::spsc_queue` (immovable) | checked | checked, contents transfer |
+| `concurrent/circular_buffer.hpp` | `circular_buffer<T>` / `circular_buffer<T, N>` / `circular_buffer<T, N, spsc_layout::low_latency>` | `boost::lockfree::spsc_queue` (immovable) | checked | checked, contents transfer |
 | `concurrent/intern_pool.hpp` | `intern_pool<T, Hash, Eq>` — content-addressed interning (hash-consing) | `boost::flyweight` | — (would fork identity) | quiescent; canonical pointers survive |
-| `concurrent/mpmc_queue.hpp` | `mpmc_queue<T>` (bounded, lock-free) | Vyukov bounded MPMC / moodycamel | — | quiescent, contents transfer |
+| `concurrent/mpmc_queue.hpp` | `mpmc_queue<T>` (bounded; lock-free try forms, fast waiting forms) | Vyukov bounded MPMC / moodycamel | — | quiescent, contents transfer |
 | `concurrent/hazard_pointer.hpp` | `hazard_pointer`, `hazard_pointer_obj_base`, `make_hazard_pointer` (the C++26 interface) + `hazard_domain`, `static_hazard_domain`, `basic_hazard_pointer`, `hazard_guard`, `hazard_reclaimer` | C++26 `<hazard_pointer>` / `folly::hazptr` | — | the domain takes its engine with it; a handle transfers its slot |
 | `concurrent/eventual.hpp` | `eventual<T>` (with `on_error`, `finally`), `nonblocking(executor, f)`, `attempt(executor, f)`, `nonblocking_overloaded`, `eventual_scope` (cancel, deadlines), `eventual_stop_token`, `eventual_source<T>`, `thread_executor`, `async_executor`, `inline_executor` | `std::future` + `std::async` / `folly::Future` / HPX `dataflow` | shares the value (a handle) | the handle |
 | `concurrent/concurrent_table.hpp` | `concurrent_table<Row, Key, Params>`, `table_change`, `table_handle`, `table_connection`, `link` (C++20, with core); the row contract in `concepts/table_row.hpp` and `interfaces/table_row.hpp` | a mutex and a map | not copyable | not moveable in this version |
@@ -309,6 +309,33 @@ ring.push_n(first, n);                 ring.pop_n(out_iterator, max);    // batc
 `try_push`/`try_pop` are wait-free. `size()`/`empty()`/`full()` are safe from any thread, as snapshots. Moves transfer the queued elements in order and leave the source empty but fully usable, capacity intact; copies are snapshots.
 
 The quiescent move-check costs the hot path **nothing**. A lock-free ring has no lock to probe, so rather than flag every op, move/copy samples `head_`/`tail_` over a short window and throws `std::runtime_error` if either index advances — a live push or pop moves an index and is caught, while push/pop themselves maintain no activity flag and pay nothing. It is best-effort by design (it makes concurrent misuse loud, not impossible), and there is no safety-vs-speed knob to choose: one ring type, always checked, always free on the hot path.
+
+### Layouts, in-place consumption, an allocator
+
+`circular_buffer<T, N, Layout, Allocator>` takes its cache-line layout at compile time, by what the ring is for. `spsc_layout::compact`, the default, is the layout above, unchanged, and the fastest for streaming. `spsc_layout::low_latency` spaces everything 128 bytes apart and gives the consumer a private copy of its own index, so it never reloads it from the line the producer polls: the round trip is 20-30% shorter (`benchmarks/queue_bench.cpp`). `try_consume(f)` and `front()`/`pop()` consume an element where it lies; they are for types that cannot move, not for speed (they measured no faster). `Allocator` allocates a runtime ring's slot array.
+
+## Queues by use case: the concept, the twin, and the choice
+
+Every bounded queue models one concept, `bounded_queue_like` (`concepts/bounded_queue.hpp`), and its virtual twin, `bounded_queue<T>` (`interfaces/bounded_queue.hpp`), with adapters both ways and one conformance kit (`interfaces/bounded_queue_conformance.hpp`): first in first out, exact capacity, a failed push changes nothing and does not move from its argument, a throwing copy leaves the queue as it was, and every element arrives exactly once under the producers and consumers the queue's `roles()` allows. The names follow the standard's concurrent-queue proposal (P0260): `try_push`, `try_pop`, and `push_wait`, `pop_wait`, which wait.
+
+`concurrent/queue_twins.hpp` (C++20) chooses the fastest queue for a use case with snicholls-core's named twins. Each queue says what it is good for; the caller says what it needs:
+
+```cpp
+using feed  = selected_queue_t<order, queue_request{.needs = {queue_capability::low_latency}}>;     // low_latency ring
+using work  = selected_queue_t<task, queue_request{.needs = {queue_capability::many_producers}}>;  // mpmc_queue
+using bulk  = selected_queue_t<tick, queue_request{}>;                                              // compact ring
+auto chosen = queue_twins<order>::make("low_latency");      // by name at run time, behind bounded_queue<order>
+```
+
+What each one is chosen for, measured against Erik Rigtorp's SPSCQueue and MPMCQueue (Mops/s; a quiet 16-core Xeon W-3245 and a 4-core i7-7700K, 2026-12-15; `make bench-queue`, and every CI leg, ARM64 included, prints the tables):
+
+| Use | Queue | What it measured |
+|---|---|---|
+| streaming, one producer, one consumer | `circular_buffer<T>` (`compact`) | 508 int64 at capacity 65536 on the Xeon, against 83 for Rigtorp's SPSCQueue and 72 for `low_latency` |
+| latency, one producer, one consumer | `circular_buffer<T, 0, spsc_layout::low_latency>` | round trip 254-269 ns median (compact 279-389, Rigtorp 248-295); p99 354-401 ns (compact 398-518, Rigtorp 430-480) |
+| many producers or consumers | `mpmc_queue<T>`, its waiting forms | 4 producers, 1 consumer: 16.0 (its try forms 5.1, Rigtorp blocking 7.8); 2x2: 12.7 (Rigtorp blocking 12.1) |
+
+**Credit.** The `low_latency` layout's 128-byte spacing and private index, in-place consumption, the allocator, `mpmc_queue`'s waiting forms (a ticket taken with `fetch_add`, then a wait on the slot) and the rule that a constructor that can throw never runs after a ticket is taken are Erik Rigtorp's ideas, from [SPSCQueue](https://github.com/rigtorp/SPSCQueue) and [MPMCQueue](https://github.com/rigtorp/MPMCQueue) (MIT). We took them where they measured faster, and left the rest: his full SPSC layout, padding every MPMC slot to a line, and capacity by `%`, which our mask beats at one producer and one consumer.
 
 ## disruptor
 

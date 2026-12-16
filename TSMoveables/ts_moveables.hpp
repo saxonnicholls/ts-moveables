@@ -64,6 +64,8 @@
 #include "interfaces/ws_extension_conformance.hpp" // IWYU pragma: export (the kit every WebSocket extension runs through)
 #include "concepts/loop_clock.hpp"               // IWYU pragma: export (loop_clock's concept twin)
 #include "interfaces/loop_clock_conformance.hpp" // IWYU pragma: export (the kit every loop clock runs through)
+#include "concepts/bounded_queue.hpp"            // IWYU pragma: export (bounded_queue's concept twin, and the adapters)
+#include "interfaces/bounded_queue_conformance.hpp" // IWYU pragma: export (the kit every bounded queue runs through)
 #include "concurrent/synchronized.hpp"                 // IWYU pragma: export
 #include "concurrent/synchronized_heterogeneous.hpp"   // IWYU pragma: export
 #include "random/os_random_source.hpp"              // IWYU pragma: export (the OS's secure random bytes, core's random_source)

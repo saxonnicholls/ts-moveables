@@ -15,9 +15,17 @@
 //  contended by two producers or two consumers at once, so the element itself
 //  needs no extra synchronisation.
 //
+//  The waiting forms (emplace_wait, push_wait, pop_wait) are after Erik Rigtorp's MPMCQueue
+//  (github.com/rigtorp/MPMCQueue, MIT): a ticket taken with fetch_add, then a wait on the ticket's cell, which under
+//  contention measured 1.6 to 3.5 times the throughput of the CAS loop (benchmarks/queue_bench.cpp). So is
+//  the rule that a constructor that can throw never runs after a ticket is taken.
+//
 
 #ifndef mpmc_queue_hpp
 #define mpmc_queue_hpp
+
+#include "../interfaces/bounded_queue.hpp"
+#include "../utils/cpu_relax.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -25,6 +33,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 namespace snicholls
@@ -42,10 +51,19 @@ namespace snicholls
     // exists to keep clean). So the move is unchecked and is the caller's
     // contract: move only a quiescent queue. This is stated, not hidden.
     //
-    // T must be nothrow-move-constructible for the element to transit a cell
-    // safely (as the algorithm assumes); most task/message types are.
+    // Exceptions. A ticket, once taken, must be published, or every thread after it waits for ever. So T must be
+    // nothrow-move-constructible and nothrow-destructible (checked below). A construction that can throw (a copy
+    // of a std::function, a std::string) runs into a temporary before the ticket is taken, and only the nothrow
+    // move runs after it. A move assignment into the caller's object that can throw runs after the cell is
+    // released. A throw therefore leaves the queue as it was.
     template <typename T>
     class mpmc_queue {
+        static_assert(std::is_nothrow_move_constructible_v<T>,
+                      "mpmc_queue<T>: T's move constructor must not throw (a taken ticket must be published)");
+        static_assert(std::is_nothrow_destructible_v<T>, "mpmc_queue<T>: T's destructor must not throw");
+
+        template <typename... Args>
+        static constexpr bool nothrow_in_place = std::is_nothrow_constructible_v<T, Args&&...>;
 
         static constexpr std::size_t cache_line_size =
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -119,7 +137,35 @@ namespace snicholls
 
         // Construct an element in place. Returns false if the queue is full.
         template <typename... Args>
-        bool emplace(Args&&... args) {
+        bool emplace(Args&&... args) noexcept(nothrow_in_place<Args...>) {
+            if constexpr (!nothrow_in_place<Args...>) {
+                // Construct first: a throw here has taken nothing. Then the nothrow move goes in
+                T value(std::forward<Args>(args)...);
+                return emplace(std::move(value));
+            } else {
+                return emplace_claimed(std::forward<Args>(args)...);
+            }
+        }
+
+        bool push(const T& v) noexcept(std::is_nothrow_copy_constructible_v<T>) { return emplace(v); }
+        bool push(T&& v) noexcept { return emplace(std::move(v)); }
+
+        // The standard's names (P0260; concepts/bounded_queue.hpp): try_ never waits. push and emplace above are
+        // the same calls. A failed try_push(T&&) has not moved from its argument.
+        template <typename... Args>
+        bool try_emplace(Args&&... args) noexcept(nothrow_in_place<Args...>) {
+            return emplace(std::forward<Args>(args)...);
+        }
+        bool try_push(const T& v) noexcept(std::is_nothrow_copy_constructible_v<T>) { return emplace(v); }
+        bool try_push(T&& v) noexcept { return emplace(std::move(v)); }
+
+        // Any number of producers and consumers at once
+        static constexpr queue_roles roles() noexcept { return mpmc_roles; }
+
+    private:
+        // Claim a free cell and construct in it; only for a construction that cannot throw
+        template <typename... Args>
+        bool emplace_claimed(Args&&... args) noexcept {
             cell* c;
             std::size_t pos = enqueue_pos_.load(std::memory_order_relaxed);
             for (;;) {
@@ -144,11 +190,86 @@ namespace snicholls
             return true;
         }
 
-        bool push(const T& v) { return emplace(v); }
-        bool push(T&& v) { return emplace(std::move(v)); }
+        // The element at a ticket whose cell is full, moved out, and the cell freed for the producer a lap ahead
+        T take(cell* c, std::size_t pos) noexcept {
+            T* p = c->ptr();
+            T out(std::move(*p));
+            p->~T();
+            // Release: frees the cell for a producer one lap ahead
+            c->seq.store(pos + mask_ + 1, std::memory_order_release);
+            return out;
+        }
+
+        // Into the caller's object: a nothrow move assignment in place; one that can throw runs after the cell is
+        // freed, so a throw loses only that element and never stalls the queue
+        void take_into(cell* c, std::size_t pos, T& out) noexcept(std::is_nothrow_move_assignable_v<T>) {
+            if constexpr (std::is_nothrow_move_assignable_v<T>) {
+                T* p = c->ptr();
+                out = std::move(*p);
+                p->~T();
+                c->seq.store(pos + mask_ + 1, std::memory_order_release);
+            } else {
+                out = take(c, pos);
+            }
+        }
+
+    public:
+
+        // ------------------------------------------------- waiting forms (after Rigtorp's MPMCQueue)
+        //
+        // Take a ticket with fetch_add, which never fails, then wait for the ticket's cell: its sequence says
+        // when the consumer one lap behind has emptied it (emplace_wait), or when the producer has filled it
+        // (pop_wait). Under contention this does one atomic RMW on the shared ticket instead of a CAS loop that
+        // every rival's success makes retry.
+        //
+        // Not lock-free: a thread that takes a ticket and is then descheduled holds up whoever takes the
+        // ticket one lap later. They wait without bound (a full queue for emplace_wait, an empty one for
+        // pop_wait), spinning with a pause; do not destroy or move the queue while any thread is inside one.
+        // Mixed freely with the try forms: a try form never takes a ticket it cannot use at once. While
+        // pop_wait callers outnumber what is queued, size() reads 0; while emplace_wait callers wait on a
+        // full queue, it can read more than capacity().
+        template <typename... Args>
+        void emplace_wait(Args&&... args) noexcept(nothrow_in_place<Args...>) {
+            if constexpr (!nothrow_in_place<Args...>) {
+                T value(std::forward<Args>(args)...);   // before the ticket: a throw takes nothing
+                emplace_wait(std::move(value));
+            } else {
+                const std::size_t pos = enqueue_pos_.fetch_add(1, std::memory_order_relaxed);
+                cell* c = &buffer_[pos & mask_];
+                // Acquire: pairs with the release that emptied this cell a lap ago
+                while (c->seq.load(std::memory_order_acquire) != pos) {
+                    utils::cpu_relax();
+                }
+                ::new (c->storage) T(std::forward<Args>(args)...);
+                c->seq.store(pos + 1, std::memory_order_release);
+            }
+        }
+
+        void push_wait(const T& v) noexcept(std::is_nothrow_copy_constructible_v<T>) { emplace_wait(v); }
+        void push_wait(T&& v) noexcept { emplace_wait(std::move(v)); }
+
+        // Move the element at the caller's ticket into out, waiting until it has been pushed
+        void pop_wait(T& out) noexcept(std::is_nothrow_move_assignable_v<T>) {
+            const std::size_t pos = dequeue_pos_.fetch_add(1, std::memory_order_relaxed);
+            cell* c = &buffer_[pos & mask_];
+            // Acquire: pairs with the producer's release that published the element
+            while (c->seq.load(std::memory_order_acquire) != pos + 1) {
+                utils::cpu_relax();
+            }
+            take_into(c, pos, out);
+        }
+
+        T pop_wait() noexcept {
+            const std::size_t pos = dequeue_pos_.fetch_add(1, std::memory_order_relaxed);
+            cell* c = &buffer_[pos & mask_];
+            while (c->seq.load(std::memory_order_acquire) != pos + 1) {
+                utils::cpu_relax();
+            }
+            return take(c, pos);
+        }
 
         // Move the front element into out. Returns false if the queue is empty.
-        bool try_pop(T& out) {
+        bool try_pop(T& out) noexcept(std::is_nothrow_move_assignable_v<T>) {
             cell* c;
             std::size_t pos = dequeue_pos_.load(std::memory_order_relaxed);
             for (;;) {
@@ -165,15 +286,11 @@ namespace snicholls
                     pos = dequeue_pos_.load(std::memory_order_relaxed);
                 }
             }
-            T* p = c->ptr();
-            out = std::move(*p);
-            p->~T();
-            // Release: frees the cell for a producer one lap ahead
-            c->seq.store(pos + mask_ + 1, std::memory_order_release);
+            take_into(c, pos, out);
             return true;
         }
 
-        std::optional<T> try_pop() {
+        std::optional<T> try_pop() noexcept {
             cell* c;
             std::size_t pos = dequeue_pos_.load(std::memory_order_relaxed);
             for (;;) {
@@ -191,7 +308,7 @@ namespace snicholls
                 }
             }
             T* p = c->ptr();
-            std::optional<T> out(std::move(*p));
+            std::optional<T> out(std::move(*p));   // one move, straight into the result
             p->~T();
             c->seq.store(pos + mask_ + 1, std::memory_order_release);
             return out;

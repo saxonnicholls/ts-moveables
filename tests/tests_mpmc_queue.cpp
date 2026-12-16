@@ -12,6 +12,10 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -173,7 +177,133 @@ void test_mpmc_concurrent()
     pass("mpmc queue concurrent (4 producers, 4 consumers, exactly-once)");
 }
 
+// The waiting forms: tickets by fetch_add, mixed with the try forms on one small queue, so producers wait on a
+// full queue and consumers on an empty one. Every value exactly once, every element destroyed.
+void test_mpmc_wait()
+{
+    {
+        mpmc_queue<Counted> q{4};
+        q.emplace_wait(1);
+        q.push_wait(Counted{2});
+        const Counted c3{3};
+        q.push_wait(c3);
+        Counted out;
+        q.pop_wait(out);
+        assert(out.v == 1);
+        assert(q.pop_wait().v == 2);
+        assert(q.try_pop(out) && out.v == 3);
+        assert(q.empty());
+        q.push_wait(Counted{4});                // left for the destructor
+    }
+    assert(Counted::alive.load() == 0);
+
+    constexpr int n_producers = 4;              // three wait, one tries
+    constexpr int n_consumers = 3;              // two wait for a quota, one waits for its values one at a time
+    constexpr std::int64_t per_producer = 60000;
+    constexpr std::int64_t total = n_producers * per_producer;
+    constexpr std::int64_t per_consumer = total / n_consumers;
+    static_assert(total % n_consumers == 0);
+
+    mpmc_queue<std::int64_t> q{8};
+    std::atomic<std::int64_t> sum{0}, count{0};
+    std::vector<std::thread> threads;
+    for (int p = 0; p < n_producers; ++p)
+        threads.emplace_back([&, p] {
+            for (std::int64_t i = 0; i < per_producer; ++i) {
+                const std::int64_t v = p * per_producer + i;
+                if (p == 0) {
+                    while (!q.push(v))
+                        std::this_thread::yield();
+                } else {
+                    q.push_wait(v);
+                }
+            }
+        });
+    for (int c = 0; c < n_consumers; ++c)
+        threads.emplace_back([&, c] {
+            std::int64_t s = 0;
+            for (std::int64_t i = 0; i < per_consumer; ++i) {
+                if (c == 0) {
+                    s += q.pop_wait();
+                } else {
+                    std::int64_t v = 0;
+                    q.pop_wait(v);
+                    s += v;
+                }
+            }
+            sum.fetch_add(s);
+            count.fetch_add(per_consumer);
+        });
+    for (auto& t : threads)
+        t.join();
+    assert(count.load() == total);
+    assert(sum.load() == total * (total - 1) / 2);
+    assert(q.empty());
+
+    pass("mpmc queue waiting forms (fetch_add tickets, mixed with try, exactly-once)");
+}
+
 } // namespace
+
+// A copy that throws on demand, a move that never does: the shape of std::function and std::string
+struct Fragile {
+    static inline bool fail_copy = false;
+    static inline bool fail_assign = false;
+    std::string s;
+    explicit Fragile(std::string v = {}) : s(std::move(v)) {}
+    Fragile(const Fragile& o) : s(o.s) { if (fail_copy) throw std::runtime_error("copy"); }
+    Fragile(Fragile&&) noexcept = default;
+    Fragile& operator=(const Fragile&) = default;
+    Fragile& operator=(Fragile&& o) {
+        if (fail_assign) throw std::runtime_error("assign");
+        s = std::move(o.s);
+        return *this;
+    }
+    ~Fragile() = default;
+};
+
+// A constructor that throws never runs after a ticket is taken, so a throw leaves the queue as it was: before
+// this, a ticket taken and never published stalled every thread behind it for ever
+void test_mpmc_throwing_construction()
+{
+    static_assert(noexcept(std::declval<mpmc_queue<int>&>().push(1)));
+    static_assert(noexcept(std::declval<mpmc_queue<std::string>&>().push(std::string{})));
+    static_assert(!noexcept(std::declval<mpmc_queue<std::string>&>().push(std::declval<const std::string&>())));
+    static_assert(noexcept(std::declval<mpmc_queue<int>&>().pop_wait()));
+
+    mpmc_queue<Fragile> q{4};
+    const Fragile keep{"a"};
+    Fragile::fail_copy = true;
+    bool threw = false;
+    try { q.push(keep); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+    threw = false;
+    try { q.push_wait(keep); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+    Fragile::fail_copy = false;
+    assert(q.empty());                      // no ticket was taken
+
+    // the queue still works, through both forms, and FIFO holds
+    assert(q.push(keep));
+    q.push_wait(Fragile{"b"});
+    Fragile out;
+    assert(q.try_pop(out) && out.s == "a");
+    assert(q.pop_wait().s == "b");
+
+    // a move assignment that throws runs after the cell is freed: the element is lost, the queue is not
+    assert(q.push(Fragile{"c"}));
+    assert(q.push(Fragile{"d"}));
+    Fragile::fail_assign = true;
+    threw = false;
+    try { (void)q.try_pop(out); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+    Fragile::fail_assign = false;
+    assert(q.size() == 1);
+    assert(q.try_pop(out) && out.s == "d");
+    assert(q.empty());
+
+    pass("mpmc queue: a throwing construction or assignment never stalls the queue");
+}
 
 void run_mpmc_queue_tests()
 {
@@ -182,4 +312,6 @@ void run_mpmc_queue_tests()
     test_mpmc_lifetimes();
     test_mpmc_move();
     test_mpmc_concurrent();
+    test_mpmc_wait();
+    test_mpmc_throwing_construction();
 }

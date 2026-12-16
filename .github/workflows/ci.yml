@@ -414,6 +414,24 @@ jobs:
             ./build/bench_compare --markdown --compare-only
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # Our queues against Erik Rigtorp's SPSCQueue and MPMCQueue (benchmark-only submodules): SPSC throughput
+      # and round trip for both circular_buffer layouts, and MPMC try and waiting forms at 1x1 to 4x4. On every
+      # leg, so ARM64 (Linux and Apple Silicon), where the 128-byte lines are native, is measured beside x86-64.
+      # Informational: shared runners have few cores, so the 4x4 rows are oversubscribed.
+      - name: Queues vs Rigtorp (informational)
+        continue-on-error: true
+        run: |
+          make build/queue_bench CXX=${{ matrix.cxx }}
+          {
+            echo "## Queues vs Rigtorp - ${{ matrix.name }}"
+            echo ""
+            echo "Cores: $(getconf _NPROCESSORS_ONLN)"
+            echo ""
+            echo '```'
+            ./build/queue_bench --quick
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       # The same suite with the optimiser off. Not redundant: -O0 is different
       # code, schedules threads differently, widens the window a race can be
       # caught in, and revives asserts that -O2 folded away.

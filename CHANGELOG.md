@@ -9,6 +9,48 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.20.0] — 2026-12-16
+
+Queues chosen by use case, faster where it was measured, with good ideas from Erik Rigtorp's SPSCQueue and MPMCQueue
+(MIT): taken where they measured faster, left where they did not.
+
+### Added
+
+- **`concepts/bounded_queue.hpp` and `interfaces/bounded_queue.hpp`**: the bounded queue's concept
+  (`bounded_queue_like`, `waiting_queue`, the C++17 traits) and its virtual twin `bounded_queue<T>`, with
+  `queue_roles`, `queue_capability`, `bounded_queue_adapter` (concept to interface, owning or as a view, with an
+  optional default capacity), `any_bounded_queue` (interface to concept), and free `push_wait`/`pop_wait` that use a
+  queue's own waiting forms or retry its try forms. No common base class: the queues stay concrete.
+- **`interfaces/bounded_queue_conformance.hpp`**: the one kit, for either form: FIFO across wraps, exact capacity, a
+  failed push changes nothing and does not move from its argument, lifetimes, a throwing copy leaves the queue as it
+  was, the waiting forms, and exactly-once in each producer's order under the queue's roles.
+- **`concurrent/queue_twins.hpp`** (C++20; needs snicholls-core 0.36): the queues as named twins of
+  `bounded_queue<T>`, each saying what it is good for. `selected_queue_t<T, queue_request{...}>` chooses the type at
+  compile time, `twin_select` and `queue_twins<T>::make(name)` at run time.
+- **`mpmc_queue` waiting forms**, `emplace_wait`, `push_wait`, `pop_wait` (after Rigtorp): a ticket taken with
+  `fetch_add`, then a wait on its cell. 1.7 to 3 times the try forms under contention, and at or above Rigtorp's
+  blocking forms. Not lock-free, which the header says. Also `try_push`, `try_emplace` (P0260's names; `push` is
+  unchanged) and `roles()`.
+- **`spsc_layout`** for `circular_buffer<T, N, Layout, Allocator>`: `compact`, the default and the layout up to 1.19,
+  and `low_latency` (after Rigtorp: 128-byte spacing, and a private copy of the consumer's own index), whose round
+  trip is 20-30% shorter. Also `try_consume(f)`, `front()`/`pop()`, an `Allocator` parameter, a constexpr mask for a
+  compile-time capacity with its slots off the mask's line, and `roles()`.
+- **`benchmarks/queue_bench.cpp`** (`make bench-queue`): SPSC throughput and round trip, in-place consumption, page
+  sizes, and MPMC at 1x1 to 4x4, against rigtorp/SPSCQueue v2.0.1 and rigtorp/MPMCQueue v1.0, now benchmark-only
+  submodules. Every CI leg runs it and prints the tables, ARM64 (Linux and Apple Silicon) included.
+
+### Fixed
+
+- **`mpmc_queue` stalled for ever when T's constructor threw.** The ticket was taken before the element was built,
+  and a ticket taken and never published blocks every thread after it. A construction that can throw (copying a
+  `std::function`, which the event loop queues, or a `std::string`) now runs into a temporary before the ticket is
+  taken, and a move assignment that can throw runs after the cell is freed. T must be nothrow-move-constructible and
+  nothrow-destructible, checked at compile time; every element type in the library is. `noexcept` now follows T.
+
+### Changed
+
+- snicholls-core is pinned at v0.37.1 (was v0.35.0); `snicholls_core_require` is 0.36.0, for the named twins.
+
 ## [1.19.3] — 2026-12-15
 
 ### Changed
