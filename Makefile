@@ -18,6 +18,7 @@
 #   make bench-transport         the carriers against each other and against sockets by hand
 #   make bench-queue             circular_buffer and mpmc_queue against Rigtorp's SPSCQueue and MPMCQueue
 #   make bench-suffix-array      suffix array builds against libsais and divsufsort
+#   make demo-genome             human chromosome 21 indexed by suffix array, then searched (downloads 12 MB once)
 #   make demo-lz-tree   one Lempel-Ziv tree built by many threads, from a function that knows nothing of threads
 #   make demo-hazard  hazard pointers: a table replaced under readers, a pipeline, a session table, an order book
 #   make demo-remote  remote execution: client and workers over loopback (C++20, POSIX)
@@ -460,6 +461,28 @@ build/persistent_index_demo: demos/text_index/persistent_index_demo.cpp demos/te
 demo-text-index: build/persistent_index_demo
 	./build/persistent_index_demo
 
+# Real DNA: human chromosome 21 (GRCh38/hg38, 46.7M bases) from UCSC's public download, fetched once into
+# GENOME_DIR and checked against its pinned SHA-256 (UCSC's md5sum.txt agrees), then indexed once and searched:
+#   GAATTC            EcoRI's cut site (a palindrome: the reverse strand is the same sequence)
+#   TATAAAA           the TATA box, where transcription starts
+#   TTAGGG x3         the telomere repeat
+#   GGCCGGGCGCGG...   the first 36 bases of the Alu consensus, the commonest repeat in the human genome
+#   CGCGCGCG          a CpG run, rare outside CpG islands because of methylation
+#   GATTACA x2        a control
+GENOME_DIR ?= $(HOME)/.cache/snicholls/genomes
+CHR21_URL := https://hgdownload.soe.ucsc.edu/goldenPath/hg38/chromosomes/chr21.fa.gz
+CHR21_SHA256 := c979ca1e5065c2521a50773473e0d0cc018fd6f3e9bb3aa90493fe7b45d57d1b
+$(GENOME_DIR)/chr21.fa:
+	@mkdir -p $(GENOME_DIR)
+	@test -f $(GENOME_DIR)/chr21.fa.gz || curl -sSfL -o $(GENOME_DIR)/chr21.fa.gz $(CHR21_URL)
+	@echo "$(CHR21_SHA256)  $(GENOME_DIR)/chr21.fa.gz" | shasum -a 256 -c - >/dev/null || \
+	    { echo "chr21.fa.gz: SHA-256 mismatch, removed"; rm -f $(GENOME_DIR)/chr21.fa.gz; exit 1; }
+	gunzip -c $(GENOME_DIR)/chr21.fa.gz > $@
+
+demo-genome: build/persistent_index_demo $(GENOME_DIR)/chr21.fa
+	./build/persistent_index_demo --fasta $(GENOME_DIR)/chr21.fa --dir $(GENOME_DIR)/chr21.index query \
+	    GAATTC TATAAAA TTAGGGTTAGGGTTAGGG GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCA CGCGCGCG GATTACAGATTACA
+
 test-mmap: build/tests_mmap
 	./build/tests_mmap
 
@@ -825,6 +848,6 @@ xcode:
 clean:
 	rm -rf build
 
-.PHONY: demo-try-catch-finally demo-portfolio-table bench-table bench-queue bench-suffix-array demo-browser-clock demo-transports bench-transport bench-transport-scaling
+.PHONY: demo-genome demo-try-catch-finally demo-portfolio-table bench-table bench-queue bench-suffix-array demo-browser-clock demo-transports bench-transport bench-transport-scaling
 .PHONY: xcode demo-portfolio-tree demo-telemetry-tree demo-disaster-response bench-tree
 .PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard bench-hazard-docker demo-eventual demo-lz-tree bench-eventual test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean

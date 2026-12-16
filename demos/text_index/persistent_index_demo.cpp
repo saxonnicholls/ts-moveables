@@ -12,6 +12,23 @@
 //      ./build/persistent_index_demo --size 400000000 --dir /big/disk/idx --keep --durable
 //      ./build/persistent_index_demo --dir /big/disk/idx query ACGTTTTACG GATTACA
 //      ./build/persistent_index_demo --file corpus.txt --dir idx --keep query "the cat"
+//      make demo-genome                          real DNA: human chromosome 21 (hg38, UCSC), indexed
+//                                                once, then searched for sequences biology knows
+//
+//  ------------------------------------------------------------- real DNA
+//
+//  --fasta reads a FASTA file: header lines skipped, sequence lines joined,
+//  every base upper-cased. Positions are the reference's own, so the runs of
+//  N (bases the assembly does not know: about 6.6M of chromosome 21's 46.7M,
+//  most of them the short arm and the centromere) stay in the text, and a hit
+//  reported at position p is at chr21:p+1 in any genome browser. While it
+//  reads, it counts what only real data has: the soft-masked (lower-case)
+//  bases, which the assembly's RepeatMasker run marked as repeats; GC content;
+//  and CpG, which mammals' DNA methylation has depleted to a quarter of what
+//  the base counts predict. In query mode every count is checked against a
+//  naive scan of the text, and both times are shown, and a DNA pattern is
+//  also searched on the reverse strand (its reverse complement), since a
+//  feature in DNA can lie on either strand.
 //
 //  ------------------------------------------------------------- the index
 //
@@ -132,6 +149,7 @@ struct source
     std::size_t size = 8'000'000;   // bases of synthetic DNA
     unsigned seed = 1;
     std::string file;               // or a file to index instead
+    bool fasta = false;             // the file is FASTA: index its bases, as described above
 
     // Names the data: two sources with the same tag hold the same text
     std::uint64_t tag() const
@@ -143,7 +161,7 @@ struct source
             std::error_code ec;
             const auto bytes = fs::file_size(file, ec);
             const auto mtime = static_cast<long long>(fs::last_write_time(file, ec).time_since_epoch().count());
-            id = "file:" + fs::absolute(file).string() + ":" + std::to_string(bytes) + ":" + std::to_string(mtime);
+            id = std::string(fasta ? "fasta:" : "file:") + fs::absolute(file).string() + ":" + std::to_string(bytes) + ":" + std::to_string(mtime);
         }
         return snicholls::wyhash(id, snicholls::fnv1a_64("persistent_index v1"));
     }
@@ -188,6 +206,67 @@ result<index_files, std::error_code> open_index(const std::string& dir, const so
     return ok(std::move(ix));
 }
 
+// What a FASTA file held, counted while it was read
+struct genome_counts
+{
+    std::size_t bases = 0, masked = 0, n = 0, gc = 0, cpg = 0, acgt = 0;
+    std::array<std::size_t, 4> of{};   // A, C, G, T
+
+    void print() const
+    {
+        const double acgt_d = static_cast<double>(acgt);
+        const double expected_cpg = static_cast<double>(of[1]) * static_cast<double>(of[2]) / acgt_d;
+        std::printf("  %zu bases: %zu ACGT, %zu N (%.1f%%), %.1f%% soft-masked as repeats\n", bases, acgt, n,
+                    100.0 * static_cast<double>(n) / static_cast<double>(bases),
+                    100.0 * static_cast<double>(masked) / static_cast<double>(bases));
+        std::printf("  GC %.1f%%; CpG observed/expected %.2f (methylation's depletion: about 0.25 in human DNA)\n",
+                    100.0 * static_cast<double>(gc) / acgt_d, static_cast<double>(cpg) / expected_cpg);
+    }
+};
+
+// Where a FASTA reader is between chunks
+struct fasta_state
+{
+    bool line_start = true;   // the next byte begins a line
+    bool header = false;      // inside a '>' line
+    char prev = 0;            // the last base, for CpG across lines and chunks
+};
+
+// One FASTA chunk into bases in place, upper-cased, counting as it goes; returns how many bases it kept
+std::size_t fasta_bases(char* chunk, std::size_t k, fasta_state& st, genome_counts& g)
+{
+    std::size_t out = 0;
+    for (std::size_t i = 0; i < k; ++i) {
+        char c = chunk[i];
+        if (c == '\n' || c == '\r') {
+            st.line_start = true;
+            st.header = false;
+            continue;
+        }
+        if (st.line_start)
+            st.header = c == '>';
+        st.line_start = false;
+        if (st.header)
+            continue;
+        if (c >= 'a' && c <= 'z') {
+            ++g.masked;
+            c = static_cast<char>(c - 'a' + 'A');
+        }
+        ++g.bases;
+        switch (c) {
+        case 'A': ++g.of[0]; ++g.acgt; break;
+        case 'C': ++g.of[1]; ++g.acgt; ++g.gc; break;
+        case 'G': ++g.of[2]; ++g.acgt; ++g.gc; g.cpg += st.prev == 'C'; break;
+        case 'T': ++g.of[3]; ++g.acgt; break;
+        case 'N': ++g.n; break;
+        default: break;
+        }
+        st.prev = c;
+        chunk[out++] = c;
+    }
+    return out;
+}
+
 // The text file: generated (or copied from the source file) once
 mapped_vector<char> make_text(const std::string& dir, const source& src)
 {
@@ -208,7 +287,11 @@ mapped_vector<char> make_text(const std::string& dir, const source& src)
         std::FILE* f = std::fopen(src.file.c_str(), "rb");
         if (!f)
             fail_hard("open source file", {errno, std::system_category()});
+        genome_counts g;
+        fasta_state st;
         for (std::size_t k; (k = std::fread(chunk.data(), 1, chunk.size(), f)) > 0;) {
+            if (src.fasta)
+                k = fasta_bases(chunk.data(), k, st, g);
             for (std::size_t i = 0; i < k; ++i)   // 0 and 1 are reserved (the sentinel sorts below the text)
                 if (static_cast<unsigned char>(chunk[i]) < 2)
                     chunk[i] = '\x02';
@@ -216,6 +299,8 @@ mapped_vector<char> make_text(const std::string& dir, const source& src)
                 fail_hard("write text.bin", r.unwrap_err_unchecked());
         }
         std::fclose(f);
+        if (src.fasta)
+            g.print();
     }
     if (auto r = t->push_back(sentinel); r.is_err())
         fail_hard("write text.bin", r.unwrap_err_unchecked());
@@ -421,6 +506,23 @@ hits search(const index_files& ix, std::string_view pat)
     return {static_cast<std::size_t>(first - sa), static_cast<std::size_t>(last - sa)};
 }
 
+// The other strand: reversed, A<->T and C<->G. Empty if the pattern is not DNA.
+std::string reverse_complement(std::string_view pat)
+{
+    std::string out(pat.rbegin(), pat.rend());
+    for (char& c : out) {
+        switch (c) {
+        case 'A': c = 'T'; break;
+        case 'T': c = 'A'; break;
+        case 'C': c = 'G'; break;
+        case 'G': c = 'C'; break;
+        case 'N': break;
+        default: return {};
+        }
+    }
+    return out;
+}
+
 std::size_t naive_count(std::string_view text, std::string_view pat)
 {
     std::size_t c = 0;
@@ -504,6 +606,7 @@ int main(int argc, char** argv)
         if (a == "--size") src.size = std::strtoull(next().c_str(), nullptr, 10);
         else if (a == "--seed") src.seed = static_cast<unsigned>(std::strtoul(next().c_str(), nullptr, 10));
         else if (a == "--file") src.file = next();
+        else if (a == "--fasta") { src.file = next(); src.fasta = true; }
         else if (a == "--dir") dir = next();
         else if (a == "--keep") keep = true;
         else if (a == "--durable") durable = true;
@@ -511,7 +614,7 @@ int main(int argc, char** argv)
         else if (a == "query") query_mode = true;
         else if (query_mode) queries.push_back(a);
         else {
-            std::fprintf(stderr, "usage: %s [--size N] [--seed S] [--file F] [--dir D] [--keep] [--durable] [--threads T] "
+            std::fprintf(stderr, "usage: %s [--size N] [--seed S] [--file F | --fasta F] [--dir D] [--keep] [--durable] [--threads T] "
                                  "[query PATTERN...]\n", argv[0]);
             return 2;
         }
@@ -530,14 +633,30 @@ int main(int argc, char** argv)
         index_files ix = open_or_build(pool, dir, src, rep, durable);
         if (rep.built)
             std::printf("built the index of %zu bytes in %.0f ms (%zu rounds)\n", ix.n(), rep.ms, rep.rounds);
+        // Each pattern on the forward strand and, for DNA, on the reverse one; every count checked by a naive scan
+        std::printf("  %-34s %9s %9s %10s %11s  %s\n", "pattern", "hits", "reverse", "index", "naive scan",
+                    src.fasta ? "first hits (chr position, 1-based)" : "first hits (offset)");
+        bool all = true;
         for (const std::string& q : queries) {
             const auto t0 = clk::now();
             const hits h = search(ix, q);
             const double us = us_since(t0);
-            std::printf("  %-32s %10zu hits  %8.1f us", q.c_str(), h.count(), us);
-            for (std::size_t i = h.first; i < std::min(h.last, h.first + 5); ++i)
-                std::printf("  @%d", ix.sa[i]);
-            std::printf("\n");
+            const std::string rc = reverse_complement(q);
+            const bool dna = !rc.empty();
+            const std::size_t rc_hits = dna && rc != q ? search(ix, rc).count() : 0;
+            const auto t1 = clk::now();
+            const std::size_t naive = naive_count(ix.view(), q);
+            const double naive_ms = ms_since(t1);
+            all = all && naive == h.count();
+            std::printf("  %-34.34s %9zu %9s %8.1f us %8.1f ms ", q.c_str(), h.count(),
+                        !dna ? "-" : rc == q ? "same" : std::to_string(rc_hits).c_str(), us, naive_ms);
+            for (std::size_t i = h.first; i < std::min(h.last, h.first + 3); ++i)
+                std::printf(" %d", ix.sa[i] + (src.fasta ? 1 : 0));
+            std::printf("%s\n", naive == h.count() ? "" : "   NAIVE SCAN DISAGREES");
+        }
+        if (!all) {
+            std::printf("a count differs from the naive scan\n");
+            return 1;
         }
         return 0;
     }

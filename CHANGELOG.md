@@ -18,6 +18,12 @@ git tag, and `make check-version` fails if those three ever disagree.
   The baseline the parallel driver on snicholls-core's `sa_is` is to beat: at 256 MB, libsais builds 13-21 MB/s
   on one thread and 43-70 MB/s on 32, and prefix doubling on 32 workers is a tenth of one libsais thread.
 
+- **`make demo-genome`**: real DNA. Human chromosome 21 (GRCh38/hg38, 46.7M bases, from UCSC; fetched once and
+  checked against a pinned SHA-256) indexed by `persistent_index_demo`'s new `--fasta`, which keeps the
+  reference's coordinates and reports the soft-masked repeats, the N runs, GC and CpG depletion, then searched for
+  EcoRI's site, the TATA box, the telomere repeat, the Alu consensus and a CpG run. In query mode the demo now checks
+  every count against a naive scan, shows both times, and searches DNA on the reverse strand too.
+
 ### Changed
 
 - **`benchmarks/support/page_allocator.hpp`**: the 2 MB page allocator, out of `queue_bench.cpp`, so both
