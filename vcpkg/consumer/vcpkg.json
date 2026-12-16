@@ -1,0 +1,7 @@
+{
+  "name": "ts-moveables-consumer",
+  "version": "0",
+  "dependencies": [
+    "ts-moveables"
+  ]
+}

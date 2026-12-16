@@ -1,0 +1,16 @@
+{
+  "default-registry": {
+    "kind": "builtin",
+    "baseline": "9eec002df1cd109f8f104cd966a763daf9751489"
+  },
+  "registries": [
+    {
+      "kind": "git",
+      "repository": "https://github.com/saxonnicholls/vcpkg-registry",
+      "baseline": "0a87626a42da315b4203f6d4771f828c7a43d135",
+      "packages": [
+        "snicholls-*"
+      ]
+    }
+  ]
+}

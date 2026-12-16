@@ -5,6 +5,26 @@ include(CMakeFindDependencyMacro)
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_dependency(Threads)
 
+# The core headers ts-moveables includes come from the installed snicholls-core, never from a copy. Its include
+# directory and its compile options (on MSVC, /utf-8 and /Zc:preprocessor, which its headers need) are taken, not its
+# C++20 requirement: ts-moveables stays usable from C++17, and core's headers that it includes in C++17 are kept so.
+find_dependency(snicholls_core @TS_MOVEABLES_CORE_MINIMUM@)
+
 include("${CMAKE_CURRENT_LIST_DIR}/ts_moveablesTargets.cmake")
+
+if(TARGET snicholls::core AND TARGET snicholls::ts_moveables)
+    get_target_property(_ts_moveables_core_include snicholls::core INTERFACE_INCLUDE_DIRECTORIES)
+    get_target_property(_ts_moveables_core_options snicholls::core INTERFACE_COMPILE_OPTIONS)
+    if(_ts_moveables_core_include)
+        set_property(TARGET snicholls::ts_moveables APPEND PROPERTY INTERFACE_INCLUDE_DIRECTORIES
+                     ${_ts_moveables_core_include})
+    endif()
+    if(_ts_moveables_core_options)
+        set_property(TARGET snicholls::ts_moveables APPEND PROPERTY INTERFACE_COMPILE_OPTIONS
+                     ${_ts_moveables_core_options})
+    endif()
+    unset(_ts_moveables_core_include)
+    unset(_ts_moveables_core_options)
+endif()
 
 check_required_components(ts_moveables)

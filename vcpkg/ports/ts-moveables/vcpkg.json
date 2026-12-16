@@ -1,0 +1,21 @@
+{
+  "name": "ts-moveables",
+  "version": "1.20.1",
+  "description": "The operating system for the snicholls libraries: threads, lock-free queues, the event loop, sockets, files, mapped storage.",
+  "homepage": "https://github.com/saxonnicholls/ts-moveables",
+  "license": "MIT",
+  "dependencies": [
+    {
+      "name": "snicholls-core",
+      "version>=": "0.36.1"
+    },
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "host": true
+    }
+  ]
+}

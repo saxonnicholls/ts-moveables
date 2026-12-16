@@ -2384,13 +2384,13 @@ adding a header, so that it appears in the navigator.
 
 ### CMake
 
-The library exports the interface target `snicholls::ts_moveables`, which carries the C++17 requirement, Threads, (on Linux) libatomic, and snicholls-core's include directory. It takes only core's include directory, not the `snicholls::core` target, so a C++17 consumer stays C++17 (core itself is C++20, but the one header used here is kept C++17-clean). If your build adds snicholls-core first, ts-moveables uses that copy: one core per build. An installed ts-moveables carries that one core header in its own tree (`include/ts_moveables/core`), so `find_package(ts_moveables)` needs no separate core install. A consumer that also installs snicholls-core should put core's include directory first, so a later core wins; the header's include guard makes the two copies one. The easiest integration is FetchContent, which fetches the core submodule too:
+The library exports the interface target `snicholls::ts_moveables`, which carries the C++17 requirement, Threads, (on Linux) libatomic, and snicholls-core's include directory. It takes only core's include directory (and, on MSVC, core's `/utf-8 /Zc:preprocessor`), not the `snicholls::core` target, so a C++17 consumer stays C++17 (core itself is C++20; the core headers used here are kept C++17-clean). If your build adds snicholls-core first, ts-moveables uses that copy: one core per build. An installed ts-moveables needs an installed snicholls-core: `find_package(ts_moveables)` finds it (`find_dependency(snicholls_core)`), and no core header is copied into ts-moveables' own tree. The easiest integration is FetchContent, which fetches the core submodule too:
 
 ```cmake
 include(FetchContent)
 FetchContent_Declare(ts_moveables
     GIT_REPOSITORY https://github.com/saxonnicholls/ts-moveables.git
-    GIT_TAG v1.19.0)
+    GIT_TAG v1.20.1)
 FetchContent_MakeAvailable(ts_moveables)
 
 target_link_libraries(my_app PRIVATE snicholls::ts_moveables)
@@ -2422,7 +2422,28 @@ ctest --test-dir build-cmake --output-on-failure   # the same cassert unit tests
 cmake --install build-cmake                        # then: find_package(ts_moveables REQUIRED)
 ```
 
-However the library arrives — vendored, fetched or installed — `#include "ts_moveables.hpp"` is the same.
+Or with vcpkg, from the family registry, which also brings snicholls-core: add the registry to `vcpkg-configuration.json`, then depend on `ts-moveables`.
+
+```json
+{
+  "registries": [
+    {
+      "kind": "git",
+      "repository": "https://github.com/saxonnicholls/vcpkg-registry",
+      "baseline": "<a commit of the registry>",
+      "packages": [ "snicholls-*", "ts-moveables" ]
+    }
+  ]
+}
+```
+
+```json
+{ "dependencies": [ "ts-moveables" ] }
+```
+
+and `find_package(ts_moveables CONFIG REQUIRED)` as above. The port lives here, in [`vcpkg/ports/ts-moveables`](vcpkg/ports/ts-moveables). Every build checks it: the CTest `check.vcpkg` installs it from the working tree with a pinned vcpkg, takes snicholls-core from the registry, and builds [`vcpkg/consumer`](vcpkg/consumer) on it in C++17. Turn the check off with `-DTS_MOVEABLES_VCPKG_CHECK=OFF`. Its first run on a machine fetches vcpkg (about a minute and a half).
+
+However the library arrives — vendored, fetched, installed or by vcpkg — `#include "ts_moveables.hpp"` is the same.
 
 CI runs the test suite on every push across Linux (x86-64 and ARM64, GCC and Clang), macOS (Apple Silicon and Intel, Apple Clang), and Windows (MSVC), in both C++17 and C++20, with ThreadSanitizer on every POSIX platform and Address + UB Sanitizers on Linux. Both TLS backends are built and run on every POSIX job, and a missing mbedTLS fails the job rather than quietly compiling itself out.
 

@@ -7,7 +7,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ts_moveables
-    VERSION 1.20.0
+    VERSION 1.20.1
     DESCRIPTION "Thread Safe Moveable Objects - moveable wrappers for the immovable C++ synchronisation primitives"
     HOMEPAGE_URL "https://github.com/saxonnicholls/ts-moveables"
     LANGUAGES CXX)
@@ -34,18 +34,33 @@ target_link_libraries(ts_moveables INTERFACE Threads::Threads)
 # snicholls-core: constexpr_for lives there. One copy of core per build: a consumer that added core first keeps its
 # own (its pin is the version) and this one is skipped. Only core's include directory is taken, not the target, so
 # ts-moveables stays usable from C++17 (core's constexpr_for.hpp is kept C++17-clean; the rest of core is C++20).
+#
+# TS_MOVEABLES_USE_INSTALLED_CORE takes an installed snicholls-core instead of third_party/core: for a package build
+# (the vcpkg port builds a release archive, which has no submodules, against vcpkg's snicholls-core). Off by default:
+# the family builds against its pinned submodule (STANDARDS section 2).
+option(TS_MOVEABLES_USE_INSTALLED_CORE "Use an installed snicholls-core (find_package) rather than third_party/core" OFF)
 if(NOT TARGET snicholls::core)
-    add_subdirectory(third_party/core EXCLUDE_FROM_ALL)
+    if(TS_MOVEABLES_USE_INSTALLED_CORE)
+        find_package(snicholls_core CONFIG REQUIRED)
+    else()
+        add_subdirectory(third_party/core EXCLUDE_FROM_ALL)
+    endif()
 endif()
-snicholls_core_require(0.36.0)
-# In the build tree: the include directory of whichever copy of core won. Installed: ts-moveables ships the one core
-# header it uses (constexpr_for.hpp, standard library only) in its own tree, include/ts_moveables/core, so an
-# installed ts-moveables needs no installed core, and an installed core elsewhere is never overwritten. The header's
-# include guard makes the two copies one if a consumer has both.
+set(TS_MOVEABLES_CORE_MINIMUM 0.36.0)   # also what the installed config asks find_dependency for
+snicholls_core_require(${TS_MOVEABLES_CORE_MINIMUM})
+# In the build tree: the include directory of whichever copy of core won. Installed: the package config finds the
+# installed snicholls_core (find_dependency) and takes its include directory and its MSVC flags, but not its C++20
+# requirement, so an installed ts-moveables needs an installed core and stays usable from C++17. Up to 1.20 the
+# install copied one core header into its own tree, but the library includes 22 of them, so an installed
+# ts-moveables could not compile ts_moveables.hpp; check.vcpkg now builds a consumer against the installed package.
 get_property(TS_MOVEABLES_CORE_DIR GLOBAL PROPERTY SNICHOLLS_CORE_SOURCE_DIR)
-target_include_directories(ts_moveables INTERFACE
-    $<BUILD_INTERFACE:${TS_MOVEABLES_CORE_DIR}/include>
-    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/ts_moveables/core>)
+if(EXISTS "${TS_MOVEABLES_CORE_DIR}/include/snicholls/core")
+    target_include_directories(ts_moveables INTERFACE $<BUILD_INTERFACE:${TS_MOVEABLES_CORE_DIR}/include>)
+else()
+    # an installed core (its config records its own directory): its include directories, in the build tree only
+    get_target_property(_ts_moveables_core_include snicholls::core INTERFACE_INCLUDE_DIRECTORIES)
+    target_include_directories(ts_moveables INTERFACE $<BUILD_INTERFACE:${_ts_moveables_core_include}>)
+endif()
 
 # Some targets (notably Clang on AArch64 Linux) lower std::atomic operations
 # such as is_lock_free() to libatomic calls instead of inlining them
@@ -176,6 +191,10 @@ if(TS_MOVEABLES_BUILD_TESTS)
     snicholls_single_include_check(ts_moveables_single_include CXX_STANDARD 17
         COMPILE_OPTIONS ${TS_MOVEABLES_SINGLE_INCLUDE_WARNINGS})
     snicholls_tooling_add_checks(SINGLE_INCLUDE)
+    option(TS_MOVEABLES_VCPKG_CHECK "check.vcpkg: vcpkg installs ts-moveables from this tree and a consumer builds on it (fetches vcpkg once per machine)" ON)
+    if(TS_MOVEABLES_VCPKG_CHECK)
+        snicholls_tooling_add_checks(VCPKG)   # vcpkg/ports/ts-moveables, built from this tree, core from the registry
+    endif()
 endif()
 
 # Install and export - headers live in subdirectories, so the tree is
@@ -183,8 +202,6 @@ endif()
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/TSMoveables/"
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ts_moveables
     FILES_MATCHING PATTERN "*.hpp")
-install(FILES "${TS_MOVEABLES_CORE_DIR}/include/snicholls/core/constexpr_for.hpp"
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ts_moveables/core/snicholls/core)
 
 install(TARGETS ts_moveables EXPORT ts_moveablesTargets)
 

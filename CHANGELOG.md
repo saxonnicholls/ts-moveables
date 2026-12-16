@@ -9,15 +9,35 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ## [Unreleased]
 
+## [1.20.1] — 2026-12-16
+
+ts-moveables can be taken with vcpkg, and an installed ts-moveables works. Also suffix arrays benchmarked
+against libsais and divsufsort, and real DNA in a demo.
+
+### Fixed
+
+- **An installed ts-moveables could not be used.** `cmake --install` copied one core header, `constexpr_for.hpp`,
+  into its own tree, but the library includes 22 of them, so a consumer of the installed package failed on
+  `#include <ts_moveables.hpp>` (`snicholls/core/concepts/random_source.hpp` not found). The package config now
+  finds the installed snicholls-core (`find_dependency(snicholls_core 0.36.0)`). It takes core's include directory,
+  and on MSVC its `/utf-8 /Zc:preprocessor`, but not its C++20 requirement, so a consumer stays C++17. No core
+  header is copied. Tested against an installed core in C++17 and C++20.
+
 ### Added
 
+- **The vcpkg port**, `vcpkg/ports/ts-moveables`, depends on `snicholls-core` from the family registry
+  (`saxonnicholls/vcpkg-registry`).
+- **`check.vcpkg`** (tooling v0.4.1): vcpkg installs ts-moveables from the working tree, with core from the
+  registry, and builds `vcpkg/consumer` in C++17. It runs when `TS_MOVEABLES_VCPKG_CHECK` is on (the default).
+- **`TS_MOVEABLES_USE_INSTALLED_CORE`** (off): builds against an installed snicholls-core instead of
+  `third_party/core`. The port uses it, because a release archive has no submodules. The family's own builds keep
+  their pinned submodule.
 - **`benchmarks/suffix_array_bench.cpp`** (`make bench-suffix-array`): suffix array builds on DNA, prose-like,
   random and highly repetitive texts, every result checked equal to libsais's: the demos' parallel prefix doubling
   against libsais v2.12.3 (Ilya Grebnov, Apache-2.0) and divsufsort 2.0.1 (Yuta Mori, MIT), now benchmark-only
   submodules; `SA_OPENMP=1` adds libsais on its OpenMP threads, and `--pages` its runs over 4 KB and 2 MB pages.
   The baseline the parallel driver on snicholls-core's `sa_is` is to beat: at 256 MB, libsais builds 13-21 MB/s
   on one thread and 43-70 MB/s on 32, and prefix doubling on 32 workers is a tenth of one libsais thread.
-
 - **`make demo-genome`**: real DNA. Human chromosome 21 (GRCh38/hg38, 46.7M bases, from UCSC; fetched once and
   checked against a pinned SHA-256) indexed by `persistent_index_demo`'s new `--fasta`, which keeps the
   reference's coordinates and reports the soft-masked repeats, the N runs, GC and CpG depletion, then searched for
@@ -26,6 +46,7 @@ git tag, and `make check-version` fails if those three ever disagree.
 
 ### Changed
 
+- `third_party/tooling` v0.3.2 -> v0.4.1.
 - **`benchmarks/support/page_allocator.hpp`**: the 2 MB page allocator, out of `queue_bench.cpp`, so both
   benchmarks share one. Its 4 KB control now opts out of transparent huge pages on Linux (`MADV_NOHUGEPAGE`),
   without which a system set to "always" gave the control huge pages too.
