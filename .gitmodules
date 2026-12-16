@@ -6,3 +6,11 @@
 	path = third_party/tooling
 	url = https://github.com/saxonnicholls/tooling.git
 	shallow = true
+[submodule "third_party/SPSCQueue"]
+	path = third_party/SPSCQueue
+	url = https://github.com/rigtorp/SPSCQueue.git
+	shallow = true
+[submodule "third_party/MPMCQueue"]
+	path = third_party/MPMCQueue
+	url = https://github.com/rigtorp/MPMCQueue.git
+	shallow = true
