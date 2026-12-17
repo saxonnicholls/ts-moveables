@@ -5,7 +5,18 @@ on:
     branches: [ main ]
     tags: [ 'v*' ]          # so a release tag is graded by the same matrix
   pull_request:
+  schedule:
+    - cron: '17 3 * * *'    # the nightly full run
   workflow_dispatch:
+    inputs:
+      full:
+        description: 'Run everything, not only what the change reaches'
+        type: boolean
+        default: false
+
+# Incremental: each step of build-and-test runs only when the change reaches its sources, and the main suites run
+# only the suites reached (tooling's changed_since_green.py, README "Incremental CI"). Everything runs on a major
+# release tag, nightly, on workflow_dispatch with full, and with [ci full] in the commit message.
 
 # Third-party versions are pinned here, by version *and* checksum, so a CI run
 # is reproducible and an upstream change cannot silently alter what was graded.
@@ -55,6 +66,14 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: recursive   # third_party/core (snicholls-core), third_party/tooling
+          fetch-depth: 0          # the base of the incremental selection: the last green run, or the previous tag
+
+      - name: What the change reaches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          changed=$(python3 third_party/tooling/scripts/changed_since_green.py --ci --explain ${{ inputs.full && '--full' || '' }})
+          echo "CHANGED=$changed" >> "$GITHUB_ENV"
 
       # MSVC C3493 has broken CI five times. It is a static property of the
       # source, so it is checked on every job rather than discovered on the one
@@ -78,15 +97,19 @@ jobs:
         run: python3 third_party/tooling/scripts/single_include.py --check
 
       - name: Unit tests (C++17)
-        run: make clean && make test CXX=${{ matrix.cxx }} STD=c++17 EXTRA_FLAGS=-Werror
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/concepts/') || contains(env.CHANGED, 'tests/interfaces/') || contains(env.CHANGED, 'tests/tests') }}
+        run: make clean && make test CXX=${{ matrix.cxx }} STD=c++17 EXTRA_FLAGS=-Werror CHANGED="$CHANGED"
 
       - name: Unit tests (C++20)
-        run: make clean && make test CXX=${{ matrix.cxx }} STD=c++20 EXTRA_FLAGS=-Werror
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/concepts/') || contains(env.CHANGED, 'tests/interfaces/') || contains(env.CHANGED, 'tests/tests') }}
+        run: make clean && make test CXX=${{ matrix.cxx }} STD=c++20 EXTRA_FLAGS=-Werror CHANGED="$CHANGED"
 
       - name: Demo
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'TSMoveables/main.cpp') }}
         run: make demo CXX=${{ matrix.cxx }} STD=c++20
 
       - name: Throughput (informational)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'benchmarks/bench.cpp') || contains(env.CHANGED, 'benchmarks/ws_hub_broadcast.cpp') || contains(env.CHANGED, 'demos/signal_slot_demo.cpp') }}
         run: |
           set -o pipefail
           make build/bench build/signal_slot_demo build/ws_hub_broadcast CXX=${{ matrix.cxx }}
@@ -101,6 +124,7 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Demos (self-verifying)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/bwt_dna_demo.cpp') || contains(env.CHANGED, 'demos/capture_replay_demo.cpp') || contains(env.CHANGED, 'demos/http_server_demo.cpp') || contains(env.CHANGED, 'demos/pcap_replay_demo.cpp') || contains(env.CHANGED, 'demos/replay_loop_demo.cpp') || contains(env.CHANGED, 'demos/taskflow_style_demo.cpp') || contains(env.CHANGED, 'demos/time_master_demo.cpp') || contains(env.CHANGED, 'demos/webhook_ws_hub_demo.cpp') }}
         run: |
           set -o pipefail
           make build/capture_replay_demo build/pcap_replay_demo build/taskflow_style_demo build/time_master_demo build/http_server_demo build/webhook_ws_hub_demo build/replay_loop_demo build/bwt_dna_demo CXX=${{ matrix.cxx }}
@@ -128,73 +152,88 @@ jobs:
       # reconnection are all exercised with no second machine. C++20 and POSIX,
       # so not on the MSVC job.
       - name: Remote execution demo (loopback self-test)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/remote_compute/') }}
         run: make demo-remote CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       # mmap/: C++20 and POSIX, like the remote demo. The tests reopen files
       # after a killed child; the demo builds, resumes and reopens a suffix-array
       # index in three mapped_vectors and checks every query against a scan.
       - name: Memory-mapped storage (tests, ASan, persistent index demo)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/text_index/persistent_index_demo.cpp') || contains(env.CHANGED, 'tests/mmap/tests_mmap.cpp') }}
         run: make test-mmap asan-mmap demo-text-index CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       - name: Whole-file reads and atomic replacement (tests, ASan)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/fs/tests_fs.cpp') }}
         run: make test-fs asan-fs CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       # The kernel's random bytes as core's random_source (its tests run in the main suite, MSVC's included); the
       # demo draws a key and core's UUID v4s from it and checks them
       - name: OS random source demo
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/random_demo.cpp') }}
         run: make demo-random CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       # Hazard pointers, the Treiber stack and the Michael-Scott queue (their tests run in the main suite, under
       # TSan and ASan where the job has them, and MSVC's): the demo replaces a table under readers, runs a
       # pipeline and checks nothing was lost, repeated or left unreclaimed
       - name: Hazard pointer demo
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/hazard_pointer_demo.cpp') }}
         run: make demo-hazard CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       # eventual and nonblocking (their tests run in the main suite): the demo composes blocking functions on a
       # pool, on threads and through std::async, and checks the answers, what was never called, and the timing
       - name: Eventual demo
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/eventual_demo.cpp') }}
         run: make demo-eventual CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       # on_error, finally and attempt: eight kinds of failure thrown at five handlers, a transfer cleaned up from
       # every state it can be left in, a deadline caught, and 3,000 calls each cleaned up exactly once
       - name: Try, catch, finally demo
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/try_catch_finally_demo.cpp') }}
         run: make demo-try-catch-finally CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       # concurrent_table (its tests run in the main suite): a multi-currency portfolio as four tables that listen to
       # each other; checks that no update is lost, no row is torn, and every table agrees with the one it listens to
       - name: Portfolio table demo
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/portfolio_table_demo.cpp') }}
         run: make demo-portfolio-table CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       # concurrent_tree (its tests run in the main suite): a fund of every kind of instrument; a launch vehicle's
       # avionics six levels deep; a mass-casualty response twelve levels deep. Each checks every level against the
       # one below it after writers on every level
       - name: Tree demos
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/disaster_response_demo.cpp') || contains(env.CHANGED, 'demos/portfolio_tree_demo.cpp') || contains(env.CHANGED, 'demos/telemetry_tree_demo.cpp') }}
         run: make demo-portfolio-tree demo-telemetry-tree demo-disaster-response CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       # The message transports (their tests run in the main suite): a quote feed over UDP, TCP, WebSocket and in
       # memory through one interface; checks every quote arrives, heartbeats find a silent subscriber, a tick packs
       # into one datagram, and a queue hands a slow listener the newest quote of each instrument
       - name: Message transport demo
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/message_transport_demo.cpp') }}
         run: make demo-transports CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       # A React clock in a browser, fed over WebSocket: checks the page is served and the feed ticks with fresh quotes
       - name: Browser clock demo
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/browser_clock_demo.cpp') }}
         run: make demo-browser-clock CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       # One Lempel-Ziv tree built by many threads through nonblocking(): checks the tree, and that threads met on
       # fewer than one in a hundred of the branches they added
       - name: Lempel-Ziv tree demo
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/lz_tree_demo.cpp') }}
         run: make demo-lz-tree CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       - name: Process lifecycle - signals, config, environment, health, boot gate (tests, ASan)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/process/') }}
         run: make test-process asan-process CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       - name: HTTP client, HTTP/1.1 and HTTP/2 (tests against our servers and scripted ones, ASan)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/client/') }}
         run: make test-client asan-client CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       # Collectives over TCP: 1 to 5 ranks as threads on 127.0.0.1 (one a forked process that
       # is killed mid-allreduce), every sum checked bit for bit; the demo runs 4 ranks as processes
       - name: Collectives over TCP - allreduce_sum, broadcast, barrier (tests, ASan, multi-process demo)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/collective_demo.cpp') || contains(env.CHANGED, 'tests/net/tests_collective.cpp') }}
         run: make test-collective asan-collective demo-collective CXX=${{ matrix.cxx }} EXTRA_FLAGS=-Werror
 
       # Autobahn|Testsuite: the external RFC 6455 grader. x86-64 Linux only -
@@ -207,7 +246,7 @@ jobs:
       # rather than GCC because the GCC job also carries the relay benchmark,
       # and that pairing is the combination whose runner kept dying.
       - name: Autobahn WebSocket conformance
-        if: ${{ matrix.os == 'ubuntu-latest' && matrix.cxx == 'clang++' }}
+        if: ${{ (matrix.os == 'ubuntu-latest' && matrix.cxx == 'clang++') && (env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/autobahn/ws_echo_server.cpp')) }}
         # Bounded, because it has taken a runner down four times: the step sat
         # at "running Autobahn cases" for the best part of an hour and the
         # runner then "lost communication with the server". It follows the
@@ -270,6 +309,7 @@ jobs:
           cmake --install mbedtls-build
 
       - name: TLS tests (OpenSSL and mbedTLS)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/tls/tests_tls.cpp') }}
         run: |
           make check-mbedtls MBEDTLS_PREFIX="$HOME/mbedtls-install"
           make test-tls CXX=${{ matrix.cxx }} STD=c++20 EXTRA_FLAGS=-Werror MBEDTLS_PREFIX="$HOME/mbedtls-install"
@@ -280,7 +320,7 @@ jobs:
       # package OpenSSL 3 only, and building 4 from source on every job would
       # cost more than the check is worth.
       - name: TLS tests against OpenSSL 4
-        if: ${{ runner.os == 'macOS' }}
+        if: ${{ (runner.os == 'macOS') && (env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/tls/tests_tls.cpp')) }}
         run: |
           brew list openssl@4 >/dev/null 2>&1 || brew install openssl@4
           rm -f build/tests_tls
@@ -301,7 +341,7 @@ jobs:
           cache: false
 
       - name: HTTP/2 client interop (Go, nghttpd)
-        if: ${{ matrix.os == 'ubuntu-latest' && matrix.cxx == 'clang++' }}
+        if: ${{ (matrix.os == 'ubuntu-latest' && matrix.cxx == 'clang++') && (env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/client/h2_interop/interop.cpp')) }}
         timeout-minutes: 10
         run: |
           { sudo apt-get update -qq && sudo apt-get install -y nghttp2-server >/dev/null; } || echo "::warning::nghttpd unavailable; grading against Go only"
@@ -319,7 +359,7 @@ jobs:
       # one job only - it is a ratio, and six runners would add noise rather
       # than confidence.
       - name: ws vs wss throughput (informational)
-        if: ${{ matrix.os == 'ubuntu-latest' && matrix.cxx == 'g++' }}
+        if: ${{ (matrix.os == 'ubuntu-latest' && matrix.cxx == 'g++') && (env.CHANGED == 'ALL' || contains(env.CHANGED, 'benchmarks/tls/ws_tls_throughput.cpp')) }}
         continue-on-error: true
         run: |
           set -o pipefail
@@ -340,6 +380,7 @@ jobs:
       # What typed signal dispatch costs against a raw epoll/kqueue loop. Six
       # platforms give a better answer than one developer laptop.
       - name: Dispatch overhead (informational)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'benchmarks/loop_dispatch.cpp') }}
         continue-on-error: true
         run: |
           make build/loop_dispatch CXX=${{ matrix.cxx }}
@@ -355,6 +396,7 @@ jobs:
       # should plateau, and hand unrolling should be a wash. --quick shrinks the
       # ranges to fit a runner's memory and time budget.
       - name: parallel_for scaling (informational)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'benchmarks/parallel_scaling.cpp') }}
         continue-on-error: true
         run: |
           make build/parallel_scaling CXX=${{ matrix.cxx }}
@@ -367,6 +409,7 @@ jobs:
       # What one request costs in CPU alone, with no sockets involved: the
       # ceiling a core cannot exceed however good the I/O layer is.
       - name: Request path cost (informational)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'benchmarks/http_request_path.cpp') }}
         continue-on-error: true
         run: |
           make build/http_request_path CXX=${{ matrix.cxx }}
@@ -380,6 +423,7 @@ jobs:
       # noisy, and the load generator is co-resident, so this tracks shape
       # rather than absolute numbers.
       - name: Multi-reactor scaling (informational)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'benchmarks/http_scale.cpp') }}
         continue-on-error: true
         run: |
           make build/http_scale CXX=${{ matrix.cxx }}
@@ -393,6 +437,7 @@ jobs:
       # moodycamel comparison: it fetches a third-party header on demand, and
       # CI runners are noisy shared machines, so it must never gate the build.
       - name: Head-to-head vs cpp-httplib (informational)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'benchmarks/http_compare.cpp') }}
         continue-on-error: true
         run: |
           make build/http_compare CXX=${{ matrix.cxx }}
@@ -405,6 +450,7 @@ jobs:
       # Head-to-head vs moodycamel. Best-effort: fetches third-party headers on
       # demand, so a network hiccup must never gate the build.
       - name: Head-to-head vs moodycamel (informational)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'benchmarks/bench.cpp') }}
         continue-on-error: true
         run: |
           make build/bench_compare CXX=${{ matrix.cxx }}
@@ -419,6 +465,7 @@ jobs:
       # leg, so ARM64 (Linux and Apple Silicon), where the 128-byte lines are native, is measured beside x86-64.
       # Informational: shared runners have few cores, so the 4x4 rows are oversubscribed.
       - name: Queues vs Rigtorp (informational)
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'benchmarks/queue_bench.cpp') }}
         continue-on-error: true
         run: |
           make build/queue_bench CXX=${{ matrix.cxx }}
@@ -436,31 +483,32 @@ jobs:
       # code, schedules threads differently, widens the window a race can be
       # caught in, and revives asserts that -O2 folded away.
       - name: Unit tests (-O0, asserts live)
-        run: make test-debug CXX=${{ matrix.cxx }} STD=c++20 EXTRA_FLAGS=-Werror
+        if: ${{ env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/concepts/') || contains(env.CHANGED, 'tests/interfaces/') || contains(env.CHANGED, 'tests/tests') }}
+        run: make test-debug CXX=${{ matrix.cxx }} STD=c++20 EXTRA_FLAGS=-Werror CHANGED="$CHANGED"
 
       # Race detection is probabilistic, so one green TSan run is weak evidence
       # for a library whose whole subject is concurrency. This repeats only the
       # suites whose bugs are interleavings (93 of 214), which is what makes
       # repetition affordable.
       - name: TSan stress (concurrency suites, repeated)
-        if: ${{ matrix.tsan }}
-        run: make stress CXX=${{ matrix.cxx }} STD=c++20 STRESS_RUNS=20
+        if: ${{ (matrix.tsan) && (env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/concepts/') || contains(env.CHANGED, 'tests/interfaces/') || contains(env.CHANGED, 'tests/tests')) }}
+        run: make stress CXX=${{ matrix.cxx }} STD=c++20 STRESS_RUNS=20 CHANGED="$CHANGED"
 
       - name: ThreadSanitizer
-        if: ${{ matrix.tsan }}
-        run: make tsan CXX=${{ matrix.cxx }} STD=c++20
+        if: ${{ (matrix.tsan) && (env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/concepts/') || contains(env.CHANGED, 'tests/interfaces/') || contains(env.CHANGED, 'tests/tests')) }}
+        run: make tsan CXX=${{ matrix.cxx }} STD=c++20 CHANGED="$CHANGED"
 
       - name: ThreadSanitizer, remote execution demo
-        if: ${{ matrix.tsan }}
+        if: ${{ (matrix.tsan) && (env.CHANGED == 'ALL' || contains(env.CHANGED, 'demos/remote_compute/')) }}
         run: make tsan-remote CXX=${{ matrix.cxx }}
 
       - name: ThreadSanitizer, collectives over TCP
-        if: ${{ matrix.tsan && runner.os == 'Linux' }}
+        if: ${{ (matrix.tsan && runner.os == 'Linux') && (env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/net/tests_collective.cpp')) }}
         run: make tsan-collective CXX=${{ matrix.cxx }}
 
       - name: Address + UB Sanitizers
-        if: ${{ matrix.asan }}
-        run: make asan CXX=${{ matrix.cxx }} STD=c++20
+        if: ${{ (matrix.asan) && (env.CHANGED == 'ALL' || contains(env.CHANGED, 'tests/concepts/') || contains(env.CHANGED, 'tests/interfaces/') || contains(env.CHANGED, 'tests/tests')) }}
+        run: make asan CXX=${{ matrix.cxx }} STD=c++20 CHANGED="$CHANGED"
 
       # LAST in this job, deliberately. It is informational, it is the
       # heaviest thing here, and it opens thousands of sockets - so it must
@@ -473,7 +521,7 @@ jobs:
       # machine-specific and one runner's are enough to catch a regression in
       # shape, while running it six times just adds noise to the summary.
       - name: Relay scaling + memory (informational)
-        if: ${{ matrix.os == 'ubuntu-latest' && matrix.cxx == 'g++' }}
+        if: ${{ (matrix.os == 'ubuntu-latest' && matrix.cxx == 'g++') && (env.CHANGED == 'ALL' || contains(env.CHANGED, 'benchmarks/ws_relay_scaling.cpp')) }}
         continue-on-error: true
         run: |
           set -o pipefail

@@ -11,6 +11,7 @@
 //    libsais           Ilya Grebnov's SA-IS (third_party/libsais, Apache-2.0), single-threaded; and, built with
 //                      `make bench-suffix-array SA_OPENMP=1`, also on its OpenMP threads (libsais_omp)
 //    divsufsort        Yuta Mori's (third_party/libdivsufsort, MIT), single-threaded
+//    core sa_is        snicholls-core's SA-IS (sequence/suffix_array.hpp), single-threaded, 32-bit unsigned index
 //
 //  Both libraries are pinned as benchmark-only submodules at their release tags; nothing here is a library
 //  dependency. This is the baseline ts-moveables' parallel driver (on core's sequence/ pieces) is to beat, and the
@@ -52,6 +53,8 @@
 #include "concurrent/thread_pool.hpp"
 
 #include "support/page_allocator.hpp"
+
+#include <snicholls/core/sequence/suffix_array.hpp>
 
 #include <divsufsort.h>
 #include <libsais.h>
@@ -155,6 +158,18 @@ void by_libsais_omp(const std::uint8_t* t, std::int32_t* sa, std::size_t n)
 void by_divsufsort(const std::uint8_t* t, std::int32_t* sa, std::size_t n)
 {
     check(divsufsort(t, sa, static_cast<saidx_t>(n)) == 0, "divsufsort");
+}
+
+// The bucket counters are allocated in the call, as libsais allocates its own: a few per cent of the suffix array.
+// std::int32_t and std::uint32_t may alias, and every index fits in 31 bits.
+void by_core_sa_is(const std::uint8_t* t, std::int32_t* sa, std::size_t n)
+{
+    namespace seq = snicholls::sequence;
+    std::vector<std::uint32_t> work(seq::sa_is_work_size(n, 256));
+    const auto r = seq::sa_is(std::span<const std::uint8_t>(t, n), 256,
+                              std::span<std::uint32_t>(reinterpret_cast<std::uint32_t*>(sa), n),
+                              std::span<std::uint32_t>(work));
+    check(r.is_ok(), "core sa_is");
 }
 
 double median(std::vector<double> v)
@@ -277,10 +292,18 @@ int main(int argc, char** argv)
     }
     const std::size_t n = megabytes * 1'000'000;
 
-    work_stealing_task_pool pool;
-    mutex_task_pool one(1);
-    std::printf("suffix arrays, 32-bit: %zu-worker pool; libsais and divsufsort single-threaded; %d repetitions\n\n",
-                pool.worker_count(), repeats);
+    // The pools exist only for prefix doubling: an idle work-stealing pool spins, and would share the cores with the
+    // single-threaded builds
+    std::unique_ptr<work_stealing_task_pool> pool;
+    std::unique_ptr<mutex_task_pool> one;
+    if (doubling) {
+        pool = std::make_unique<work_stealing_task_pool>();
+        one = std::make_unique<mutex_task_pool>(1);
+        std::printf("suffix arrays, 32-bit: %zu-worker pool; the libraries single-threaded; %d repetitions\n\n",
+                    pool->worker_count(), repeats);
+    } else {
+        std::printf("suffix arrays, 32-bit: the libraries single-threaded; %d repetitions\n\n", repeats);
+    }
 
     std::vector<variant> variants;
     variants.emplace_back("libsais", by_libsais);
@@ -294,6 +317,7 @@ int main(int argc, char** argv)
         variants.emplace_back("libsais, OpenMP threads, 2 MB pages", by_libsais_omp, memory::huge);
 #endif
     variants.emplace_back("divsufsort", by_divsufsort);
+    variants.emplace_back("core sa_is", by_core_sa_is);
     // The demo's build returns a vector of its own; the copy out is a few milliseconds against seconds
     const auto doubling_on = [](auto& p) {
         return [&p](const std::uint8_t* t, std::int32_t* sa, std::size_t n) {
@@ -302,8 +326,8 @@ int main(int argc, char** argv)
         };
     };
     if (doubling) {
-        variants.emplace_back("prefix doubling, all workers", doubling_on(pool));
-        variants.emplace_back("prefix doubling, one worker", doubling_on(one));
+        variants.emplace_back("prefix doubling, all workers", doubling_on(*pool));
+        variants.emplace_back("prefix doubling, one worker", doubling_on(*one));
     }
 
     run_case("dna", text_index::make_dna(n, 1), variants);

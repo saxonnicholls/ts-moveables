@@ -145,7 +145,7 @@ check-version:
 # different code, schedules threads differently and widens the windows a race
 # has to be caught in, and an assert that -O2 folded away is live again here.
 test-debug: build/tests_o0
-	./build/tests_o0
+	./build/tests_o0 $(TEST_ARGS)
 
 # Race detection is probabilistic, so one green TSan run is weak evidence for a
 # library whose whole subject is concurrency. This runs only the suites whose
@@ -156,14 +156,22 @@ stress: build/tests_tsan
 	@for i in $$(seq 1 $(STRESS_RUNS)); do \
 	    printf 'tsan concurrency run %s/%s ... ' "$$i" "$(STRESS_RUNS)"; \
 	    TSAN_OPTIONS="suppressions=tests/tsan.supp halt_on_error=1" \
-	        ./build/tests_tsan concurrency > /tmp/stress.$$$$.log 2>&1 \
+	        ./build/tests_tsan concurrency $(TEST_ARGS) > /tmp/stress.$$$$.log 2>&1 \
 	        || { echo FAILED; cat /tmp/stress.$$$$.log; rm -f /tmp/stress.$$$$.log; exit 1; }; \
 	    echo ok; rm -f /tmp/stress.$$$$.log; \
 	done
 	@echo "$(STRESS_RUNS) TSan runs of the concurrency suites: clean"
 
+# Incremental runs: CHANGED is tooling's changed_since_green.py output (ALL, or ';'-separated paths). Unset, every
+# suite runs; set, only the suites of the sources it names (`make test CHANGED="$$(python3
+# third_party/tooling/scripts/changed_since_green.py)"`, or `make test-changed`).
+TEST_ARGS = $(if $(CHANGED),'--changed=$(CHANGED)')
+
 test: build/tests
-	./build/tests
+	./build/tests $(TEST_ARGS)
+
+test-changed:
+	@$(MAKE) --no-print-directory test CHANGED="$$(python3 third_party/tooling/scripts/changed_since_green.py --explain)"
 
 # TLS is the one opt-in part of the library: it needs a third-party library, so
 # it builds and runs separately and the core stays dependency-free.
@@ -243,10 +251,10 @@ h2spec: build/h2_server
 	./scripts/run_h2spec.sh
 
 tsan: build/tests_tsan
-	TSAN_OPTIONS="suppressions=tests/tsan.supp" ./build/tests_tsan
+	TSAN_OPTIONS="suppressions=tests/tsan.supp" ./build/tests_tsan $(TEST_ARGS)
 
 asan: build/tests_asan
-	./build/tests_asan
+	./build/tests_asan $(TEST_ARGS)
 
 demo: build/demo
 	./build/demo
@@ -850,4 +858,4 @@ clean:
 
 .PHONY: demo-genome demo-try-catch-finally demo-portfolio-table bench-table bench-queue bench-suffix-array demo-browser-clock demo-transports bench-transport bench-transport-scaling
 .PHONY: xcode demo-portfolio-tree demo-telemetry-tree demo-disaster-response bench-tree
-.PHONY: all test test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard bench-hazard-docker demo-eventual demo-lz-tree bench-eventual test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean
+.PHONY: all test test-changed test-debug stress check-msvc check-tests tsan asan demo bench demo-signals demo-capture demo-pcap demo-taskflow demo-timemaster demo-http demo-webhook demo-remote tsan-remote bench-remote bench-tokenizer demo-bwt demo-replay demo-drones test-tls check-mbedtls check-version autobahn h2spec bench-http bench-scale bench-request bench-dispatch bench-wshub bench-parallel bench-pool-dispatch bench-relay bench-relay-memory bench-wss bench-rpc test-mmap asan-mmap bench-mmap test-fs asan-fs demo-random bench-random demo-hazard bench-hazard bench-hazard-docker demo-eventual demo-lz-tree bench-eventual test-process asan-process test-client asan-client test-collective asan-collective tsan-collective demo-collective bench-collective h2-client-interop demo-text-index single-include amalgamate check-amalgamate check clean

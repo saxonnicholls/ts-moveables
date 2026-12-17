@@ -12,7 +12,11 @@
 
 #include "test_helpers.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <iostream>
+#include <iterator>
+#include <string_view>
 #include <shared_mutex>
 #include <thread>
 #include <type_traits>
@@ -881,142 +885,171 @@ void test_everything_in_one_object()
 
 } // namespace
 
-// ./build/tests                  every suite, as always
-// ./build/tests concurrency       only the suites whose bugs are interleavings
+// ./build/tests                          every suite
+// ./build/tests concurrency              only the suites whose bugs are interleavings
+// ./build/tests tests/tests_tcp.cpp ...  only the suites of these sources (tests/tests.cpp: the ones in this file),
+//                                        as tooling's affected-tests step names them; with `concurrency`, only those
+//                                        of them that are concurrency suites
+// ./build/tests --changed='<list>'       changed_since_green.py's output: ALL or nothing given runs every suite,
+//                                        else the suites whose sources are in the ';'-separated list
+// ./build/tests --list                   every suite's source, and whether it is a concurrency suite
 //
-// The filter exists so the concurrency suites can be run MANY times under a
+// The concurrency filter exists so the concurrency suites can be run MANY times under a
 // sanitizer without paying for the HTTP, WebSocket and logging suites each
 // round. Race detection is probabilistic: a single green TSan run is weak
 // evidence for a library whose entire subject is concurrency, and the cheapest
 // way to strengthen it is repetition of the part that can actually race.
-int main(int argc, char** argv)
+// Selecting by source lets CI run only the suites whose code changed.
+namespace {
+
+// The tests written in this file: the moveable primitives
+void run_this_file_tests(bool concurrency_only)
 {
-    bool concurrency_only = false;
-    for (int i = 1; i < argc; ++i)
-        if (std::string(argv[i]) == "concurrency")
-            concurrency_only = true;
-
-    if (concurrency_only) {
-        test_atomic_basics();
-        test_atomic_copy_move();
-        test_atomic_threaded();
-        test_atomic_in_container();
-        test_atomic_flag();
-        test_mutex_basics();
-        test_mutex_exclusion();
-        test_mutex_move();
-        test_mutex_variants();
-        test_spin_lock();
-        test_condition_variable();
-        test_condition_variable_any();
-        run_synchronized_tests();
-        run_circular_buffer_tests();
-        run_disruptor_tests();
-        run_signal_tests();
-        run_mpmc_queue_tests();
-        run_seqlock_tests();
-        run_thread_pool_tests();
-        run_parallel_for_tests();
-        run_global_tests();
-        run_hazard_reclamation_concept_tests();
-        run_hazard_reclamation_interface_tests();
-        run_hazard_pointer_tests();
-        run_hazard_structures_tests();
-        run_atomic_smart_ptr_tests();
-        run_eventual_tests();
-        run_concurrent_table_tests();
-        run_concurrent_tree_tests();
-        run_instrument_tree_tests();
-        run_tree_query_tests();
-        run_tree_query_tests();
-    run_tree_stream_tests();
-        run_tree_view_tests();
-        test_once_flag();
-        test_semaphore();
-        test_latch();
-        test_barrier();
-        std::cout << "\nAll " << tests_run << " concurrency tests passed\n";
-        return 0;
+    if (!concurrency_only) {
+        test_constexpr_and_noexcept();
+        test_zero_size_overhead();
     }
-
-    test_constexpr_and_noexcept();
-    test_zero_size_overhead();
-
     test_atomic_basics();
     test_atomic_copy_move();
     test_atomic_threaded();
     test_atomic_in_container();
     test_atomic_flag();
-
     test_mutex_basics();
     test_mutex_exclusion();
     test_mutex_move();
     test_mutex_variants();
-    test_mutex_in_container();
-
+    if (!concurrency_only)
+        test_mutex_in_container();
     test_spin_lock();
-
     test_condition_variable();
     test_condition_variable_any();
+}
 
-    run_synchronized_tests();
-    run_circular_buffer_tests();
-    run_intern_pool_tests();
-    run_websocket_client_tests();
-    run_disruptor_tests();
-    run_signal_tests();
-    run_mpmc_queue_tests();
-    run_seqlock_tests();
-    run_thread_pool_tests();
-    run_parallel_for_tests();
-    run_moveability_tests();
-    run_tcp_tests();
-    run_udp_tests();
-    run_thread_placement_tests();
-    run_message_transport_tests();
-    run_latest_board_tests();
-    run_event_loop_tests();
-    run_http_server_tests();
-    run_websocket_tests();
-    run_ws_broadcast_hub_tests();
-    run_ws_deflate_tests();
-    run_logging_tests();
-    run_http2_tests();
-    run_global_tests();
-    run_transport_concept_tests();
-    run_transport_interface_tests();
-    run_random_tests();
-    run_protocol_delegate_concept_tests();
-    run_protocol_delegate_interface_tests();
-    run_ws_extension_concept_tests();
-    run_ws_extension_interface_tests();
-    run_loop_clock_concept_tests();
-    run_loop_clock_interface_tests();
-    run_table_row_concept_tests();
-    run_table_row_interface_tests();
-    run_bounded_queue_concept_tests();
-    run_bounded_queue_interface_tests();
-    run_queue_twins_tests();
-    run_hazard_reclamation_concept_tests();
-    run_hazard_reclamation_interface_tests();
-    run_hazard_pointer_tests();
-    run_hazard_structures_tests();
-    run_atomic_smart_ptr_tests();
-    run_eventual_tests();
-    run_concurrent_table_tests();
-    run_concurrent_tree_tests();
-    run_instrument_tree_tests();
-    run_tree_stream_tests();
-    run_tree_view_tests();
-
+void run_this_file_sync_tests(bool concurrency_only)
+{
     test_once_flag();
-
     test_semaphore();
     test_latch();
     test_barrier();
+    if (!concurrency_only)
+        test_everything_in_one_object();
+}
 
-    test_everything_in_one_object();
+struct suite {
+    const char* source;
+    void (*run)();
+    bool concurrency;
+};
 
-    std::cout << "\nAll " << tests_run << " tests passed\n";
+constexpr suite suites[] = {
+        {"tests/tests_synchronized.cpp", run_synchronized_tests, true},
+        {"tests/tests_circular_buffer.cpp", run_circular_buffer_tests, true},
+        {"tests/tests_intern_pool.cpp", run_intern_pool_tests, false},
+        {"tests/tests_websocket_client.cpp", run_websocket_client_tests, false},
+        {"tests/tests_disruptor.cpp", run_disruptor_tests, true},
+        {"tests/tests_signal.cpp", run_signal_tests, true},
+        {"tests/tests_mpmc_queue.cpp", run_mpmc_queue_tests, true},
+        {"tests/tests_seqlock.cpp", run_seqlock_tests, true},
+        {"tests/tests_thread_pool.cpp", run_thread_pool_tests, true},
+        {"tests/tests_parallel_for.cpp", run_parallel_for_tests, true},
+        {"tests/tests_moveability.cpp", run_moveability_tests, false},
+        {"tests/tests_tcp.cpp", run_tcp_tests, false},
+        {"tests/tests_udp.cpp", run_udp_tests, false},
+        {"tests/tests_thread_placement.cpp", run_thread_placement_tests, false},
+        {"tests/tests_message_transports.cpp", run_message_transport_tests, false},
+        {"tests/tests_latest_board.cpp", run_latest_board_tests, false},
+        {"tests/tests_event_loop.cpp", run_event_loop_tests, false},
+        {"tests/tests_http_server.cpp", run_http_server_tests, false},
+        {"tests/tests_websocket.cpp", run_websocket_tests, false},
+        {"tests/tests_ws_broadcast_hub.cpp", run_ws_broadcast_hub_tests, false},
+        {"tests/tests_ws_deflate.cpp", run_ws_deflate_tests, false},
+        {"tests/tests_logging.cpp", run_logging_tests, false},
+        {"tests/tests_http2.cpp", run_http2_tests, false},
+        {"tests/tests_global.cpp", run_global_tests, true},
+        {"tests/concepts/transport_delegate_test.cpp", run_transport_concept_tests, false},
+        {"tests/interfaces/transport_delegate_test.cpp", run_transport_interface_tests, false},
+        {"tests/tests_random.cpp", run_random_tests, false},
+        {"tests/concepts/protocol_delegate_test.cpp", run_protocol_delegate_concept_tests, false},
+        {"tests/interfaces/protocol_delegate_test.cpp", run_protocol_delegate_interface_tests, false},
+        {"tests/concepts/ws_extension_test.cpp", run_ws_extension_concept_tests, false},
+        {"tests/interfaces/ws_extension_test.cpp", run_ws_extension_interface_tests, false},
+        {"tests/concepts/loop_clock_test.cpp", run_loop_clock_concept_tests, false},
+        {"tests/interfaces/loop_clock_test.cpp", run_loop_clock_interface_tests, false},
+        {"tests/concepts/table_row_test.cpp", run_table_row_concept_tests, false},
+        {"tests/interfaces/table_row_test.cpp", run_table_row_interface_tests, false},
+        {"tests/concepts/bounded_queue_test.cpp", run_bounded_queue_concept_tests, false},
+        {"tests/interfaces/bounded_queue_test.cpp", run_bounded_queue_interface_tests, false},
+        {"tests/tests_queue_twins.cpp", run_queue_twins_tests, false},
+        {"tests/concepts/hazard_reclamation_test.cpp", run_hazard_reclamation_concept_tests, true},
+        {"tests/interfaces/hazard_reclamation_test.cpp", run_hazard_reclamation_interface_tests, true},
+        {"tests/tests_hazard_pointer.cpp", run_hazard_pointer_tests, true},
+        {"tests/tests_hazard_structures.cpp", run_hazard_structures_tests, true},
+        {"tests/tests_atomic_smart_ptr.cpp", run_atomic_smart_ptr_tests, true},
+        {"tests/tests_eventual.cpp", run_eventual_tests, true},
+        {"tests/tests_concurrent_table.cpp", run_concurrent_table_tests, true},
+        {"tests/tests_concurrent_tree.cpp", run_concurrent_tree_tests, true},
+        {"tests/tests_instrument_tree.cpp", run_instrument_tree_tests, true},
+        {"tests/tests_tree_query.cpp", run_tree_query_tests, true},
+        {"tests/tests_tree_stream.cpp", run_tree_stream_tests, true},
+        {"tests/tests_tree_view.cpp", run_tree_view_tests, true},
+};
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    bool concurrency_only = false;
+    std::vector<std::string_view> only;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        if (a == "concurrency")
+            concurrency_only = true;
+        else if (a == "--list") {
+            std::cout << "tests/tests.cpp concurrency\n";
+            for (const auto& s : suites)
+                std::cout << s.source << (s.concurrency ? " concurrency" : "") << '\n';
+            return 0;
+        } else if (a.rfind("--changed=", 0) == 0) {
+            // tooling's selection: the sources it names that are suites here; the rest are other targets' business
+            std::string_view list = a.substr(10);
+            if (list.empty() || list == "ALL")
+                continue;
+            bool any = false;
+            while (!list.empty()) {
+                const auto cut = list.find(';');
+                const auto path = list.substr(0, cut);
+                list = cut == std::string_view::npos ? std::string_view{} : list.substr(cut + 1);
+                if (path == "tests/tests.cpp"
+                    || std::any_of(std::begin(suites), std::end(suites), [&](const suite& s) { return path == s.source; })) {
+                    only.push_back(path);
+                    any = true;
+                }
+            }
+            if (!any) {
+                std::cout << "no suite here is reached by the change\n";
+                return 0;
+            }
+        } else
+            only.push_back(a);
+    }
+    for (const auto o : only)
+        if (o != "tests/tests.cpp"
+            && std::none_of(std::begin(suites), std::end(suites), [&](const suite& s) { return o == s.source; })) {
+            std::cerr << "no suite for " << o << " (--list names them)\n";
+            return 2;
+        }
+    const auto chosen = [&](std::string_view source) {
+        return only.empty() || std::find(only.begin(), only.end(), source) != only.end();
+    };
+
+    if (chosen("tests/tests.cpp"))
+        run_this_file_tests(concurrency_only);
+    for (const auto& s : suites)
+        if (chosen(s.source) && (!concurrency_only || s.concurrency))
+            s.run();
+    if (chosen("tests/tests.cpp"))
+        run_this_file_sync_tests(concurrency_only);
+
+    std::cout << "\nAll " << tests_run << (concurrency_only ? " concurrency" : "") << " tests passed\n";
     return 0;
 }
